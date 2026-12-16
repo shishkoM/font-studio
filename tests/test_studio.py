@@ -311,6 +311,25 @@ class WindowTests(LibraryCase):
         box = ui.FamilyDelegate.areas(self.win.list.visualRect(index))[key]
         QTest.mouseClick(self.win.list.viewport(), Qt.LeftButton, pos=box.center())
 
+    def test_preview_allows_renaming_a_visible_font_and_limits_cache(self):
+        self.open_window()
+        w = self.win
+        w.grab()
+        row, other = w.model.items
+        font = w.fonts.get(row, 28)
+        self.assertIsNotNone(font)
+        path = Path(row["path"])
+        moved = path.rename(path.with_suffix(".moved"))
+        self.assertIsNotNone(w.fonts.get(row, 32))
+        w.fonts.MAX_FONTS = 1
+        w.fonts.clear()
+        moved.rename(path)
+        self.assertIsNotNone(w.fonts.get(row, 28))
+        self.assertIsNotNone(w.fonts.get(other, 28))
+        self.assertEqual(list(w.fonts.cache), [other["path"]])
+        w.fonts.clear()
+        self.assertEqual(w.fonts.cached_bytes, 0)
+
     def test_selection_across_searches_and_preview_dialogs(self):
         self.open_window()
         w = self.win

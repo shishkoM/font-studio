@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -202,20 +203,38 @@ def status_text(row):
 
 
 class PreviewFonts:
-    """One registration per file across the list and both dialogs."""
+    """Share a bounded set of in-memory fonts across the list and both dialogs."""
+
+    MAX_FONTS = 128
+    MAX_BYTES = 96 * 1024 * 1024
 
     def __init__(self):
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.cached_bytes = 0
 
     def get(self, face, size):
         path = face.get("path")
         if not path:
             return None
-        if path not in self.cache:
-            fid = QFontDatabase.addApplicationFont(path)
+        if path in self.cache:
+            self.cache.move_to_end(path)
+        else:
+            # Registering a file path lets Qt keep a Windows file mapping open
+            # even after unregistering the font. Close the file before previewing.
+            try:
+                data = Path(path).read_bytes()
+            except OSError:
+                return None
+            while self.cache and (
+                len(self.cache) >= self.MAX_FONTS or self.cached_bytes + len(data) > self.MAX_BYTES
+            ):
+                self._evict_oldest()
+            fid = QFontDatabase.addApplicationFontFromData(data)
             names = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
-            self.cache[path] = (fid, names)
-        _, names = self.cache[path]
+            used = len(data) if fid >= 0 else 0
+            self.cache[path] = (fid, names, used)
+            self.cached_bytes += used
+        _, names, _ = self.cache[path]
         if not names:
             return None
         family = next((n for n in names if n.casefold() == face["family"].casefold()), names[0])
@@ -223,11 +242,15 @@ class PreviewFonts:
         font.setStyleName(face.get("preview_subfamily") or face.get("subfamily", ""))
         return font
 
+    def _evict_oldest(self):
+        _, (fid, _, used) = self.cache.popitem(last=False)
+        if fid >= 0:
+            QFontDatabase.removeApplicationFont(fid)
+        self.cached_bytes -= used
+
     def clear(self):
-        for fid, _ in self.cache.values():
-            if fid >= 0:
-                QFontDatabase.removeApplicationFont(fid)
-        self.cache.clear()
+        while self.cache:
+            self._evict_oldest()
 
 
 class FamilyDelegate(QStyledItemDelegate):
