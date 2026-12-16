@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -58,6 +59,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -68,13 +70,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from folder_picker import FolderPicker
 from font_library import (
     CONFIG_PATH,
     EXTENSIONS,
     LIBRARY_DIR,
     ROOT,
     Database,
+    ScanCancelled,
     filter_catalog,
+    folder_catalog,
     install_windows_font,
     notify_font_change,
     scan_fonts,
@@ -115,6 +120,7 @@ DEFAULT_SETTINGS = {
     "last_scan_done": False,
     "last_system_scan": 0,
     "language": "all",
+    "last_folder": "",
 }
 
 
@@ -328,6 +334,8 @@ class FamilyDelegate(QStyledItemDelegate):
         p.drawLine(x - 12, y + 5, x - 12, y + 63)
 
         box = areas["preview"]
+        if self.owner.preview_dir:
+            box.setLeft(areas["try"].right() + 15)
         font = self.owner.fonts.get(row, self.owner.preview_slider.value())
         if font:
             sample = self.owner.sample_text(row)
@@ -351,6 +359,8 @@ class FamilyDelegate(QStyledItemDelegate):
             label(box, "קובץ התצוגה חסר" if not row["path"] else "לא ניתן להציג את הגופן", 14, c["warn"])
 
         for name, title in (("try", "התנסות"), ("install", "התקנה")):
+            if self.owner.preview_dir and name != "try":
+                return
             active = bool(font) if name == "try" else bool(row["installable"])
             if name == "install" and not active:
                 title = "מותקן" if row["installed"] == count else "חסר"
@@ -392,7 +402,9 @@ class FamilyList(QListView):
         index = self.indexAt(pos)
         if index.isValid():
             areas = FamilyDelegate.areas(self.visualRect(index))
-            for key in ("check", "try", "install", "favorite"):
+            for key in (
+                ("check", "try") if self.owner.preview_dir else ("check", "try", "install", "favorite")
+            ):
                 if areas[key].contains(pos):
                     return index, key
         return index, None
@@ -647,6 +659,14 @@ class FontStudio(QMainWindow):
         self.favorite_changes = {}
         self.pool = QThreadPool(self)
         self.cancel_event = threading.Event()
+        self.stopping = threading.Event()
+        self.activity = "startup"
+        self.pending = None
+        self.picker = None
+        self.scope = None
+        self.preview_dir = None
+        self.preview_catalog = []
+        self.last_errors = []
         self.db = None
         self.busy = True
         self.closing = False
@@ -660,6 +680,7 @@ class FontStudio(QMainWindow):
         self.search_timer.timeout.connect(self.refresh)
         self.startup_timer = QTimer(self, singleShot=True)
         self.startup_timer.timeout.connect(self.initialize_database)
+        self.maintenance_due = True
         self.maintenance = QTimer(self, singleShot=True, interval=1800)
         self.maintenance.timeout.connect(self.scan_default_locations)
         self.init_ui()
@@ -688,7 +709,7 @@ class FontStudio(QMainWindow):
         header.addLayout(heading)
         header.addStretch()
         self.scan_btn = button(
-            "＋  ייבוא תיקייה", self.choose_folder, "primary", "ייבוא כולל תיקיות משנה · Ctrl+Shift+O"
+            "פתיחת תיקייה", self.choose_folder, "primary", "תצוגה או ייבוא כולל תיקיות משנה · Ctrl+Shift+O"
         )
         self.files_btn = button("הוספת קבצים", self.choose_files, tip="בחירת קובץ אחד או יותר · Ctrl+O")
         self.rescan_btn = button("סריקה מחדש", self.rescan, tip="רענון הספרייה וגופני Windows · F5")
@@ -697,6 +718,20 @@ class FontStudio(QMainWindow):
             header.addWidget(control)
         layout.addLayout(header)
 
+        self.scope_bar = QWidget()
+        scope_layout = QHBoxLayout(self.scope_bar)
+        scope_layout.setContentsMargins(0, 0, 0, 0)
+        self.scope_label = plain_label("", "heading")
+        self.scope_label.setMinimumWidth(0)
+        self.scope_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.scope_import = button("ייבוא לספרייה", self.import_preview, "primary")
+        self.scope_folder = button("פתיחה בסייר", self.open_scope)
+        self.scope_exit = button("חזרה לספרייה", self.leave_scope)
+        scope_layout.addWidget(self.scope_label, 1)
+        for widget in (self.scope_import, self.scope_folder, self.scope_exit):
+            scope_layout.addWidget(widget)
+        self.scope_bar.hide()
+        layout.addWidget(self.scope_bar)
         panel = QFrame()
         panel.setObjectName("panel")
         tools = QVBoxLayout(panel)
@@ -806,8 +841,18 @@ class FontStudio(QMainWindow):
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(7)
         self.cancel_btn = button("ביטול סריקה", self.cancel_scan, "quiet")
+        self.library_btn = button(
+            "תיקיית הספרייה",
+            lambda: self.open_directory(LIBRARY_DIR),
+            "quiet",
+            "פתיחת מיקום קובצי הספרייה בסייר Windows",
+        )
+        self.details_btn = button("פרטי סריקה", self.show_errors, "quiet")
+        self.details_btn.hide()
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_btn)
+        self.statusBar().addPermanentWidget(self.details_btn)
+        self.statusBar().addPermanentWidget(self.library_btn)
         self.statusBar().setSizeGripEnabled(False)
         self.shortcuts = []
         for sequence, fn in (
@@ -956,7 +1001,8 @@ class FontStudio(QMainWindow):
         self.search.selectAll()
 
     def change_language(self):
-        self.settings["language"] = self.language.currentData()
+        if not self.scope:
+            self.settings["language"] = self.language.currentData()
         self.save_timer.start()
         self.refresh()
 
@@ -972,7 +1018,9 @@ class FontStudio(QMainWindow):
     def empty_action(self):
         if self.db is None:
             self.initialize_database()
-        elif self.catalog:
+        elif self.scope and self.empty_button.text() == "בחירת תיקייה אחרת":
+            self.choose_folder()
+        elif self.catalog or self.scope:
             self.reset_filters()
         else:
             self.choose_files()
@@ -981,8 +1029,15 @@ class FontStudio(QMainWindow):
         self.search_timer.stop()
         if self.db is None:
             return
+        visible = self.catalog
+        if self.scope:
+            visible = (
+                self.preview_catalog
+                if self.preview_dir
+                else folder_catalog(self.catalog, self.scope["matched"])
+            )
         rows = filter_catalog(
-            self.catalog,
+            visible,
             self.search.text(),
             self.favorites.isChecked(),
             self.language.currentData(),
@@ -1005,9 +1060,7 @@ class FontStudio(QMainWindow):
         self.list.verticalScrollBar().setValue(scroll if keep_scroll else 0)
         self.stack.setCurrentIndex(0 if rows else 1)
         self.results.setText(f"{len(rows):,} משפחות")
-        self.summary.setText(
-            f"{len(self.catalog):,} משפחות  ·  {sum(f['count'] for f in self.catalog):,} סגנונות"
-        )
+        self.summary.setText(f"{len(visible):,} משפחות  ·  {sum(f['count'] for f in visible):,} סגנונות")
         self.reset.setEnabled(
             bool(
                 self.search.text()
@@ -1017,7 +1070,11 @@ class FontStudio(QMainWindow):
             )
         )
         if not rows:
-            if self.catalog:
+            if self.scope and not visible:
+                self.empty_title.setText("לא נמצאו גופנים להצגה")
+                self.empty_note.setText("התיקייה אינה מכילה גופני TTF, OTF, TTC או OTC שניתן לקרוא.")
+                self.empty_button.setText("בחירת תיקייה אחרת")
+            elif visible:
                 self.empty_title.setText("אין גופנים מתאימים")
                 self.empty_note.setText("אפשר לשנות את החיפוש או לנקות את המסננים.")
                 self.empty_button.setText("ניקוי מסננים")
@@ -1025,7 +1082,7 @@ class FontStudio(QMainWindow):
                 self.empty_title.setText("הספרייה עדיין ריקה")
                 self.empty_note.setText("גררו לכאן קבצים או תיקיות, או בחרו גופנים מהמחשב.")
                 self.empty_button.setText("הוספת קבצים")
-            self.empty_button.setVisible(not self.busy or bool(self.catalog))
+            self.empty_button.setVisible(not self.busy or self.can_open())
         self.update_selection()
 
     def on_selection(self, selected, deselected):
@@ -1081,6 +1138,9 @@ class FontStudio(QMainWindow):
             self.toggle_favorite(row)
 
     def toggle_favorite(self, row):
+        if self.preview_dir:
+            self.statusBar().showMessage("לשמירת מועדפים יש לייבא את התיקייה לספרייה.")
+            return
         try:
             value = self.db.toggle_favorite(row["family"])
             if self.busy:
@@ -1102,11 +1162,15 @@ class FontStudio(QMainWindow):
         test = menu.addAction("התנסות בגופן")
         favorite = menu.addAction("הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים")
         install = menu.addAction("התקנת המשקלים הזמינים…")
-        install.setEnabled(bool(row["installable"]) and not self.busy)
+        install.setEnabled(bool(row["installable"]) and not self.busy and not self.preview_dir)
+        favorite.setEnabled(not self.preview_dir)
         menu.addSeparator()
         copy = menu.addAction("העתקת שם המשפחה")
+        face = next(f for f in row["faces"] if f["sha256"] == row["digest"])
+        source = face["source_path"]
         folder = menu.addAction("פתיחת תיקיית הגופן")
         folder.setEnabled(bool(row["path"]))
+        origin = menu.addAction("פתיחת תיקיית המקור") if source and source != row["path"] else None
         details = menu.addAction("פרטי המשפחה")
         chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
         if chosen == test:
@@ -1118,7 +1182,9 @@ class FontStudio(QMainWindow):
         elif chosen == copy:
             QApplication.clipboard().setText(row["family"])
         elif chosen == folder:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(row["path"]).parent)))
+            self.open_directory(Path(row["path"]).parent)
+        elif origin is not None and chosen == origin:
+            self.open_directory(Path(source).parent)
         elif chosen == details:
             info = QMessageBox(self)
             info.setWindowTitle("פרטי המשפחה")
@@ -1127,6 +1193,29 @@ class FontStudio(QMainWindow):
             info.setInformativeText("\n".join(f"{f['weight']} — {f['path']}" for f in row["faces"]))
             info.exec()
         menu.deleteLater()
+
+    def open_directory(self, directory):
+        directory = Path(directory)
+        if directory.is_dir():
+            if os.name == "nt":
+                try:
+                    os.startfile(str(directory))
+                    return True
+                except OSError:
+                    pass
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                return True
+        error = QMessageBox(self)
+        error.setWindowTitle("לא ניתן לפתוח את התיקייה")
+        error.setTextFormat(Qt.PlainText)
+        error.setText("בדקו שהתיקייה קיימת ושיש הרשאת גישה אליה.")
+        error.setInformativeText(str(directory))
+        copy = error.addButton("העתקת הנתיב", QMessageBox.ActionRole)
+        error.addButton("סגירה", QMessageBox.RejectRole)
+        error.exec()
+        if error.clickedButton() == copy:
+            QApplication.clipboard().setText(str(directory))
+        return False
 
     def persist(self):
         self.save_timer.stop()
@@ -1137,14 +1226,20 @@ class FontStudio(QMainWindow):
 
     def set_busy(self, busy, cancellable=True):
         self.busy = busy
-        for widget in (self.scan_btn, self.files_btn, self.rescan_btn):
-            widget.setEnabled(not busy and self.db is not None)
+        if not busy:
+            self.activity = None
+        for widget in (self.scan_btn, self.files_btn, self.scope_import):
+            widget.setEnabled(self.can_open())
+        self.scope_exit.setEnabled(not busy or self.activity == "automatic")
+        self.rescan_btn.setEnabled(not busy and self.db is not None)
         self.cancel_btn.setVisible(busy and cancellable)
         self.cancel_btn.setEnabled(busy and cancellable)
         self.progress.setVisible(busy)
         if busy:
             self.progress.setRange(0, 0)
-        self.empty_button.setEnabled(not busy or bool(self.catalog))
+        self.empty_button.setEnabled(self.can_open() or bool(self.catalog) or not busy)
+        if self.db is not None and not self.model.items:
+            self.empty_button.setVisible(not busy or self.can_open())
 
     def start_worker(self, work, finished):
         worker = Worker(work)
@@ -1156,12 +1251,14 @@ class FontStudio(QMainWindow):
     def initialize_database(self):
         if self.closing:
             return
+        self.activity = "startup"
         self.set_busy(True, False)
+        stop = self.stopping
 
         def open_catalog(progress):
             db = Database()
             try:
-                return db, db.catalog()
+                return db, db.catalog(stop)
             except Exception:
                 db.close()
                 raise
@@ -1177,11 +1274,14 @@ class FontStudio(QMainWindow):
         self.refresh()
         self.statusBar().showMessage("לייבוא מהיר אפשר לגרור קבצים ותיקיות לחלון")
         self.maintenance.start()
+        self.start_pending()
 
     def scan_default_locations(self):
         if self.closing:
             return
-        if self.busy or QApplication.activeModalWidget():
+        if self.scope:
+            return
+        if self.busy or self.picker or QApplication.activeModalWidget():
             self.maintenance.start()
             return
         age = time.time() - self.settings["last_system_scan"]
@@ -1192,21 +1292,44 @@ class FontStudio(QMainWindow):
             include_installed=os.name == "nt" and not 0 <= age < 7 * 86400,
         )
 
+    def can_open(self):
+        return (
+            not self.closing
+            and self.pending is None
+            and (self.activity in ("startup", "automatic") or (not self.busy and self.db is not None))
+        )
+
     def choose_folder(self):
-        if self.busy or not self.db:
+        if not self.can_open():
             return
-        folder = QFileDialog.getExistingDirectory(self, "בחירת תיקייה לייבוא", str(Path.home()))
-        if folder:
-            self.run_scan([Path(folder)])
+        if self.picker:
+            self.picker.raise_()
+            return
+        last = self.settings.get("last_folder")
+        picker = FolderPicker(self, Path(last) if last and Path(last).is_dir() else Path.home())
+        self.picker = picker
+        picker.finished.connect(self.folder_picked)
+        picker.open()
+
+    def folder_picked(self, result):
+        picker, self.picker = self.picker, None
+        if result == QDialog.Accepted and picker.folder and not self.closing:
+            self.settings["last_folder"] = str(picker.folder)
+            self.save_timer.start()
+            self.request_import([picker.folder], preview=picker.preview_only)
+        picker.deleteLater()
 
     def choose_files(self):
-        if self.busy or not self.db:
+        if not self.can_open():
             return
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "בחירת גופנים", str(Path.home()), "קובצי גופנים (*.ttf *.otf *.ttc *.otc)"
+            self,
+            "בחירת גופנים",
+            self.settings.get("last_folder") or str(Path.home()),
+            "קובצי גופנים (*.ttf *.otf *.ttc *.otc)",
         )
         if paths:
-            self.run_scan([Path(p) for p in paths])
+            self.request_import([Path(p) for p in paths])
 
     @staticmethod
     def drop_paths(event):
@@ -1214,63 +1337,122 @@ class FontStudio(QMainWindow):
         return [path for path in paths if path.is_dir() or path.suffix.lower() in EXTENSIONS]
 
     def dragEnterEvent(self, event):
-        if not self.busy and self.db and self.drop_paths(event):
+        if self.can_open() and self.drop_paths(event):
             event.setDropAction(Qt.CopyAction)
             event.accept()
 
     def dropEvent(self, event):
         paths = self.drop_paths(event)
-        if paths and self.db and not self.busy:
+        if paths and self.can_open():
             event.setDropAction(Qt.CopyAction)
             event.accept()
-            self.run_scan(paths)
+            self.request_import(paths)
+
+    def request_import(self, roots, *, preview=False):
+        if not self.can_open() or not roots:
+            return
+        if self.activity in ("startup", "automatic"):
+            self.pending = (roots, preview)
+            self.scan_btn.setEnabled(False)
+            self.files_btn.setEnabled(False)
+            self.scope_import.setEnabled(False)
+            if self.activity == "automatic":
+                self.cancel_event.set()
+                self.cancel_btn.setEnabled(False)
+            self.statusBar().showMessage("מכין את התיקייה לפתיחה…")
+            return
+        self.run_scan(roots, preview=preview)
+
+    def start_pending(self):
+        if self.pending and not self.closing:
+            roots, preview = self.pending
+            self.pending = None
+            self.run_scan(roots, preview=preview)
+            return True
+        return False
 
     def rescan(self):
         if self.db and not self.busy:
-            self.maintenance.stop()
-            self.run_scan([LIBRARY_DIR], reconcile=True, include_installed=os.name == "nt")
+            if self.scope:
+                self.request_import(self.scope["roots"], preview=bool(self.preview_dir))
+            else:
+                self.maintenance.stop()
+                self.run_scan([LIBRARY_DIR], reconcile=True, include_installed=os.name == "nt")
 
-    def run_scan(self, roots, *, automatic=False, reconcile=False, include_installed=False):
+    def run_scan(self, roots, *, automatic=False, reconcile=False, include_installed=False, preview=False):
         if self.busy or self.db is None or self.closing:
-            if not automatic:
-                self.statusBar().showMessage("מתבצעת פעולה אחרת. נסו שוב בסיום הסריקה.")
             return
         self.cancel_event.clear()
+        self.activity = "automatic" if automatic else "scan"
         self.set_busy(True)
         self.statusBar().showMessage("מאתר קובצי גופנים…")
-        db, cancel = self.db, self.cancel_event
+        self.details_btn.hide()
+        db, cancel, stop = self.db, self.cancel_event, self.stopping
+        known = self.catalog
 
         def work(progress):
-            if not automatic:
-                db.backup()
-            result = scan_fonts(
-                db, roots, cancel, progress, reconcile=reconcile, include_installed=include_installed
+            workspace = (
+                tempfile.TemporaryDirectory(prefix="FontStudio-", ignore_cleanup_errors=True)
+                if preview
+                else None
             )
-            result.update(automatic=automatic, reconcile=reconcile, include_installed=include_installed)
-            return result, db.catalog()
+            target = db
+            try:
+                if workspace:
+                    target = Database(preview_dir=Path(workspace.name))
+                elif not automatic:
+                    db.backup(cancel)
+                result = scan_fonts(
+                    target, roots, cancel, progress, reconcile=reconcile, include_installed=include_installed
+                )
+                result.update(
+                    automatic=automatic,
+                    reconcile=reconcile,
+                    include_installed=include_installed,
+                    roots=roots,
+                    workspace=workspace,
+                )
+                if stop.is_set() or (cancel.is_set() and (automatic or preview)):
+                    return result, []
+                catalog = target.catalog(stop)
+                if preview:
+                    installed = {f["sha256"] for group in known for f in group["faces"] if f["installed"]}
+                    for group in catalog:
+                        for f in group["faces"]:
+                            f["installed"] = int(f["sha256"] in installed)
+                    catalog = folder_catalog(catalog, result["matched"])
+                return result, catalog
+            except ScanCancelled:
+                return dict(cancelled=True, workspace=workspace, automatic=automatic), []
+            finally:
+                if target is not db:
+                    target.close()
 
         self.start_worker(work, self.scan_done)
 
     def cancel_scan(self):
         self.cancel_event.set()
         self.cancel_btn.setEnabled(False)
-        self.statusBar().showMessage("עוצר לאחר הקובץ הנוכחי…")
+        self.statusBar().showMessage("עוצר את הסריקה…")
 
     def on_progress(self, current, total, message):
-        if self.cancel_event.is_set():
+        if self.closing or self.cancel_event.is_set():
             return
         self.progress.setRange(0, max(1, total))
         self.progress.setValue(current)
         self.statusBar().showMessage(message)
 
-    def load_catalog(self, catalog):
-        self.catalog = catalog
+    def apply_favorite_changes(self):
         # A favorite can change after the scan worker has taken its snapshot.
         if self.favorite_changes:
-            for family in catalog:
+            for family in self.catalog:
                 if family["family"] in self.favorite_changes:
                     family["favorite"] = self.favorite_changes[family["family"]]
             self.favorite_changes.clear()
+
+    def load_catalog(self, catalog):
+        self.catalog = catalog
+        self.apply_favorite_changes()
         self.fonts.clear()
         # A selection can span searches. Keep the exact face originally picked.
         by_name = {r["family"]: r for r in catalog}
@@ -1290,44 +1472,142 @@ class FontStudio(QMainWindow):
                 del self.chosen[name]
         self.refresh(keep_scroll=True)
 
+    def release_preview(self):
+        self.preview_catalog = []
+        if self.preview_dir:
+            try:
+                self.preview_dir.cleanup()
+            except OSError as exc:
+                self.statusBar().showMessage(f"לא ניתן לנקות קבצים זמניים · {exc}")
+            self.preview_dir = None
+
+    def show_scope(self, result, catalog):
+        if not self.scope:
+            self.saved_filters = (
+                self.search.text(),
+                self.language.currentIndex(),
+                self.status.currentIndex(),
+                self.favorites.isChecked(),
+                self.list.verticalScrollBar().value(),
+            )
+        self.clear_selection()
+        self.fonts.clear()
+        self.release_preview()
+        self.scope = result
+        self.preview_dir = result["workspace"]
+        if self.preview_dir:
+            self.preview_catalog = catalog
+        else:
+            self.catalog = catalog
+            self.apply_favorite_changes()
+        roots = result["roots"]
+        path = roots[0]
+        label = (path.name or str(path)) if len(roots) == 1 else f"{len(roots)} פריטים"
+        mode = "תצוגה ללא העתקה" if self.preview_dir else "תוצאות הייבוא"
+        self.scope_label.setText(f"{mode}   ·   {label}")
+        self.scope_label.setToolTip("\n".join(map(str, roots)))
+        self.scope_import.setVisible(bool(self.preview_dir and result["matched"]))
+        self.scope_bar.show()
+        self.setWindowTitle(f"{APP_NAME} — {label} ({len(result['matched'])})")
+        self.rescan_btn.setText("רענון התיקייה")
+        with QSignalBlocker(self.search), QSignalBlocker(self.language), QSignalBlocker(self.status):
+            self.search.clear()
+            self.status.setCurrentIndex(0)
+            self.language.setCurrentIndex(0)
+            self.favorites.setChecked(False)
+        self.favorites.setEnabled(not self.preview_dir)
+        self.refresh()
+        if self.scope_import.isVisible():
+            self.scope_import.setFocus()
+
+    def leave_scope(self):
+        if not self.scope:
+            return
+        self.clear_selection()
+        self.fonts.clear()
+        self.release_preview()
+        self.scope = None
+        self.setWindowTitle(APP_NAME)
+        self.scope_bar.hide()
+        self.rescan_btn.setText("סריקה מחדש")
+        self.favorites.setEnabled(True)
+        query, language, status, favorite, scroll = self.saved_filters
+        with QSignalBlocker(self.search), QSignalBlocker(self.language), QSignalBlocker(self.status):
+            self.search.setText(query)
+            self.language.setCurrentIndex(language)
+            self.status.setCurrentIndex(status)
+            self.favorites.setChecked(favorite)
+        self.refresh()
+        self.list.doItemsLayout()
+        self.list.verticalScrollBar().setValue(scroll)
+        self.statusBar().showMessage("ספריית הגופנים")
+        self.details_btn.hide()
+        if self.maintenance_due:
+            self.maintenance.start()
+
+    def import_preview(self):
+        if self.scope and self.preview_dir:
+            self.request_import(self.scope["roots"])
+
+    def open_scope(self):
+        if self.scope:
+            root = self.scope["roots"][0]
+            self.open_directory(root if root.is_dir() else root.parent)
+
+    def show_errors(self):
+        info = QMessageBox(self)
+        info.setWindowTitle("פריטי הסריקה שדולגו")
+        info.setTextFormat(Qt.PlainText)
+        info.setText("\n".join(self.last_errors))
+        info.exec()
+
     def scan_done(self, payload):
         result, catalog = payload
         self.set_busy(False)
-        if self.closing:
-            self.close()
+        if self.closing or result.get("cancelled"):
+            if result.get("workspace"):
+                result["workspace"].cleanup()
+            if self.closing:
+                self.close()
+                return
+            if not result.get("automatic") and catalog:
+                self.load_catalog(catalog)
+            self.statusBar().showMessage("הסריקה בוטלה. גופנים שנשמרו בספרייה זמינים לשימוש.")
+            if self.start_pending():
+                self.maintenance.start()
             return
-        self.load_catalog(catalog)
-        if not result["cancelled"] and result["reconcile"]:
+        if self.start_pending():
+            self.maintenance.start()
+            return
+        if result["reconcile"]:
+            self.maintenance_due = False
+            self.load_catalog(catalog)
             if not result["skipped"]:
                 self.settings["last_scan_done"] = True
             if result["system_complete"]:
                 self.settings["last_system_scan"] = time.time()
             self.persist()
-        action = "הסריקה בוטלה" if result["cancelled"] else "הסריקה הסתיימה"
-        text = (
-            f"{action}  ·  נוספו {result['imported']:,}  ·  קיימים {result['duplicates']:,}"
-            f"  ·  דולגו {result['skipped']:,}"
-        )
+        else:
+            self.show_scope(result, catalog)
+        self.last_errors = result["errors"]
+        self.details_btn.setVisible(bool(self.last_errors))
+        if result.get("workspace"):
+            text = f"נמצאו {result['found']:,} קבצים  ·  {len(result['matched']):,} גופנים בתצוגה  ·  דולגו {result['skipped']:,}"
+        else:
+            text = (
+                f"נסרקו {result['found']:,} קבצים  ·  נוספו {result['imported']:,}  ·  קיימים {result['duplicates']:,}"
+                f"  ·  דולגו {result['skipped']:,}"
+            )
+        if result["include_installed"] and not result["system_complete"]:
+            text += "  ·  בדיקת ההתקנות חלקית"
         self.statusBar().showMessage(text)
-        if not result["automatic"]:
-            msg = QMessageBox(self)
-            msg.setWindowTitle("סיכום סריקה")
-            msg.setTextFormat(Qt.PlainText)
-            msg.setText(text)
-            note = f"נמצאו {result['found']:,} קבצים."
-            if result["cancelled"]:
-                note += " גופנים שכבר יובאו נשמרו."
-            elif result["include_installed"] and not result["system_complete"]:
-                note += " בדיקת ההתקנות לא הושלמה. מצבי התקנה קיימים נשמרו."
-            msg.setInformativeText(note)
-            if result["errors"]:
-                msg.setDetailedText("\n".join(result["errors"]))
-            msg.exec()
 
     def worker_error(self, err):
         self.set_busy(False)
         if self.closing:
             self.close()
+            return
+        if self.db is not None and self.start_pending():
             return
         if self.db is None:
             self.results.setText("הספרייה לא נטענה")
@@ -1346,6 +1626,9 @@ class FontStudio(QMainWindow):
         msg.exec()
 
     def install_family(self, row):
+        if self.preview_dir:
+            self.statusBar().showMessage("להתקנת גופנים בחרו תחילה בייבוא לספרייה.")
+            return
         if self.busy:
             self.statusBar().showMessage("ניתן להתקין גופנים בסיום הסריקה")
             return
@@ -1366,23 +1649,27 @@ class FontStudio(QMainWindow):
         confirm.exec()
         if confirm.clickedButton() != accept or self.busy:
             return
+        self.activity = "install"
         self.set_busy(True, False)
         self.statusBar().showMessage("מתקין גופנים…")
         db = self.db
+        stop = self.stopping
 
         def work(progress):
             db.backup()
             errors = []
             for face in faces:
+                if stop.is_set():
+                    break
                 try:
                     install_windows_font(face)
                     db.mark_installed(face["sha256"])
                 except (OSError, ValueError) as exc:
                     errors.append(f"{face['weight']} · {exc}")
             count = len(faces) - len(errors)
-            if count:
+            if count and not stop.is_set():
                 notify_font_change()
-            return count, errors, db.catalog()
+            return count, errors, db.catalog(stop)
 
         self.start_worker(work, self.install_done)
 
@@ -1403,6 +1690,11 @@ class FontStudio(QMainWindow):
     def closeEvent(self, event):
         self.maintenance.stop()
         self.save_timer.stop()
+        self.search_timer.stop()
+        self.stopping.set()
+        self.pending = None
+        if self.picker is not None:
+            self.picker.reject()
         if self.busy and not self.startup_timer.isActive():
             # Finish the current file before closing SQLite. Never wait on the UI thread.
             self.closing = True
@@ -1415,6 +1707,7 @@ class FontStudio(QMainWindow):
         self.search_timer.stop()
         self.persist()
         self.fonts.clear()
+        self.release_preview()
         if self.db is not None:
             self.db.close()
             self.db = None
@@ -1444,6 +1737,10 @@ def main():
     if not app_icon.isNull():
         win.setWindowIcon(app_icon)
     win.show()
+    # Windows "Open with" and dropping a folder on the executable use the same read-only preview.
+    initial = [Path(value).absolute() for value in sys.argv[1:] if value and not value.startswith("-")]
+    if initial:
+        win.request_import(initial, preview=True)
 
     # Reinforce native Win32 taskbar icons after the HWND has been created.
     if sys.platform == "win32" and not app_icon.isNull():

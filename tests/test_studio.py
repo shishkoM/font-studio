@@ -284,6 +284,35 @@ class ImportTests(LibraryCase):
                 lib.install_windows_font(face)
             self.assertEqual(registry.SetValueEx.call_count, 1)
 
+    def test_cancel_during_multi_face_export_rolls_back_and_skips_the_rest(self):
+        ttc = TTCollection()
+        ttc.fonts = [TTFont(self.regular), TTFont(self.bold)]
+        path = self.root / "two.ttc"
+        ttc.save(path)
+        ttc.close()
+        save = TTFont.save
+        calls = []
+
+        def stop_after_first(font, *args, **kwargs):
+            save(font, *args, **kwargs)
+            calls.append(True)
+            self.cancel.set()
+
+        with patch.object(TTFont, "save", stop_after_first):
+            result = self.scan(path)
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.db.catalog(), [])
+        self.assertEqual(list((lib.DATA_DIR / "ExtractedFonts").rglob("*.ttf")), [])
+
+    def test_cancel_during_copy_leaves_no_partial_font(self):
+        digest = lib.file_hash(self.regular)
+        self.cancel.set()
+        with self.assertRaises(lib.ScanCancelled):
+            lib.copy_verified(self.regular, self.library, "test", digest, cancel=self.cancel)
+        self.assertEqual(list(self.library.iterdir()), [])
+
 
 class WindowTests(LibraryCase):
     @classmethod
@@ -329,6 +358,157 @@ class WindowTests(LibraryCase):
         self.assertEqual(list(w.fonts.cache), [other["path"]])
         w.fonts.clear()
         self.assertEqual(w.fonts.cached_bytes, 0)
+
+    def test_folder_picker_preview_then_import_restores_filters(self):
+        self.open_window()
+        w = self.win
+        folder = self.root / "אוסף עם רווחים"
+        nested = folder / "תיקיית משנה"
+        nested.mkdir(parents=True)
+        duplicate = folder / "כפול.ttf"
+        duplicate.write_bytes(self.bold.read_bytes())
+        new = build_font(nested / "new.TTF", family="Unique Family")
+        (folder / "broken.otf").write_bytes(b"bad")
+        w.search.setText("Other")
+        w.language.setCurrentIndex(1)
+        w.refresh()
+        self.assertEqual(w.model.rowCount(), 1)
+        original = set(self.library.iterdir())
+        QTest.mouseClick(w.scan_btn, Qt.LeftButton)
+        picker = w.picker
+        self.assertTrue(picker.isVisible())
+        picker.address.setText(str(folder))
+        QTest.keyClick(picker.address, Qt.Key_Return)
+        self.wait_until(lambda: picker.model.rowCount(picker.view.rootIndex()) >= 3)
+        index = picker.model.index(str(nested))
+        self.assertTrue(index.isValid())
+        picker.descend(index)
+        self.assertEqual(picker.path(), nested)
+        QTest.mouseClick(picker.up, Qt.LeftButton)
+        self.assertEqual(picker.path(), folder)
+        QTest.mouseClick(picker.open_button, Qt.LeftButton)
+        self.wait_until(lambda: not w.busy)
+        self.assertTrue(w.scope_import.isVisible())
+        self.assertEqual(w.model.rowCount(), 2)
+        self.assertIn("Unique Family", [r["family"] for r in w.model.items])
+        self.assertEqual(w.model.items[0]["preview_subfamily"], "Bold")
+        self.assertTrue(w.details_btn.isVisible())
+        self.assertEqual(original, set(self.library.iterdir()))
+        self.assertIsNone(self.db.lookup(lib.file_hash(new)))
+        w.grab()
+        QTest.mouseClick(w.scope_import, Qt.LeftButton)
+        self.wait_until(lambda: not w.busy)
+        self.assertEqual(w.scope["imported"], 1)
+        self.assertEqual(w.scope["duplicates"], 1)
+        self.assertEqual(w.model.rowCount(), 2)
+        self.assertEqual(len(set(self.library.iterdir()) - original), 1)
+        self.assertTrue(Path(self.db.lookup(lib.file_hash(new))["path"]).is_file())
+        QTest.mouseClick(w.scope_exit, Qt.LeftButton)
+        self.assertEqual(w.search.text(), "Other")
+        self.assertEqual(w.language.currentData(), "he")
+        self.assertEqual(w.model.rowCount(), 1)
+        self.assertFalse(w.scope_bar.isVisible())
+
+    def test_invalid_then_empty_folder(self):
+        self.open_window()
+        w = self.win
+        w.scan_btn.click()
+        picker = w.picker
+        picker.address.setText(str(self.root / "absent"))
+        picker.import_button.click()
+        self.assertTrue(picker.isVisible())
+        self.assertIsNone(picker.folder)
+        empty = self.root / "empty"
+        empty.mkdir()
+        picker.address.setText(str(empty))
+        picker.import_button.click()
+        self.wait_until(lambda: not w.busy)
+        self.assertTrue(w.empty_button.isVisible())
+        self.assertEqual(w.model.rowCount(), 0)
+        w.empty_button.click()
+        self.assertTrue(w.picker.isVisible())
+        w.picker.reject()
+        w.scope_exit.click()
+        self.assertEqual(w.model.rowCount(), 2)
+
+    def test_import_takes_priority_during_background_scan(self):
+        self.open_window()
+        w = self.win
+        started = threading.Event()
+        original = lib.scan_fonts
+
+        def wait_for_request(db, roots, cancel, progress, **kwargs):
+            if kwargs.get("reconcile"):
+                started.set()
+                self.assertTrue(cancel.wait(4))
+            return original(db, roots, cancel, progress, **kwargs)
+
+        folder = self.root / "nested"
+        folder.mkdir()
+        build_font(folder / "test.ttf", family="First Choice")
+        with patch.object(ui, "scan_fonts", wait_for_request):
+            w.scan_default_locations()
+            self.wait_until(started.is_set)
+            self.assertTrue(w.scan_btn.isEnabled())
+            w.scan_btn.click()
+            w.picker.address.setText(str(folder))
+            w.picker.import_button.click()
+            self.wait_until(lambda: not w.busy)
+            self.assertTrue(w.scope_bar.isVisible())
+            self.assertEqual([r["family"] for r in w.model.items], ["First Choice"])
+            self.assertIsNone(w.pending)
+            self.assertEqual(w.settings["last_system_scan"], 0)
+
+    def test_startup_open_folder_and_cleanup_collection(self):
+        folder = self.root / "collections"
+        folder.mkdir()
+        ttc = TTCollection()
+        ttc.fonts = [TTFont(self.regular), TTFont(self.bold)]
+        ttc.save(folder / "two.ttc")
+        ttc.close()
+        window = ui.FontStudio()
+        self.addCleanup(window.close)
+        window.show()
+        window.request_import([folder], preview=True)
+        self.wait_until(lambda: not window.busy)
+        self.assertEqual(window.model.items[0]["count"], 2)
+        self.assertEqual(self.db.catalog(), [])
+        self.assertFalse((lib.DATA_DIR / "ExtractedFonts").exists())
+        temp = Path(window.preview_dir.name)
+        self.assertEqual(len(list(temp.rglob("*.ttf"))), 2)
+        window.close()
+        self.assertFalse(temp.exists())
+
+    def test_explorer_opens_the_requested_directory(self):
+        self.open_window()
+        with (
+            patch.object(ui.QDesktopServices, "openUrl", return_value=True) as desktop,
+            patch.object(os, "startfile", create=True) as native,
+        ):
+            self.win.library_btn.click()
+            if os.name == "nt":
+                native.assert_called_once_with(str(self.library))
+                native.side_effect = OSError("no shell")
+                self.win.library_btn.click()
+            self.assertEqual(Path(desktop.call_args.args[0].toLocalFile()), self.library)
+
+    def test_close_does_not_reload_the_catalog_after_cancellation(self):
+        self.open_window()
+        w = self.win
+        started = threading.Event()
+
+        def work(db, roots, cancel, progress, **kwargs):
+            started.set()
+            cancel.wait(3)
+            return {"cancelled": True}
+
+        with patch.object(ui, "scan_fonts", work), patch.object(w.db, "catalog", wraps=w.db.catalog) as read:
+            w.run_scan([self.library], automatic=True)
+            self.wait_until(started.is_set)
+            w.close()
+            self.wait_until(lambda: not w.isVisible())
+            read.assert_not_called()
+            self.assertIsNone(w.db)
 
     def test_selection_across_searches_and_preview_dialogs(self):
         self.open_window()

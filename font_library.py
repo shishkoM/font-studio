@@ -76,15 +76,25 @@ def safe_name(s: str) -> str:
     return (s or "Font")[:120]
 
 
-def file_hash(path: Path) -> str:
+class ScanCancelled(Exception):
+    """Unwind only uncommitted work when the user stops a scan."""
+
+
+def checkpoint(cancel):
+    if cancel is not None and cancel.is_set():
+        raise ScanCancelled()
+
+
+def file_hash(path: Path, cancel=None) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            checkpoint(cancel)
             h.update(chunk)
     return h.hexdigest()
 
 
-def windows_installed_font_locations():
+def windows_installed_font_locations(cancel=None):
     """Return Windows font folders and explicitly registered font files."""
     if os.name != "nt":
         return [], [], False
@@ -102,6 +112,8 @@ def windows_installed_font_locations():
             try:
                 with winreg.OpenKey(hive, FONT_KEY) as key:
                     for index in range(winreg.QueryInfoKey(key)[1]):
+                        if cancel is not None and cancel.is_set():
+                            return [], [], False
                         try:
                             _, value, _ = winreg.EnumValue(key, index)
                             if not isinstance(value, str) or not value.strip():
@@ -123,7 +135,12 @@ def windows_installed_font_locations():
     except ImportError:
         complete = False
     unique_roots = list(dict.fromkeys(p for p in roots if p.is_dir()))
-    unique_files = list(dict.fromkeys(p for p in files if p.is_file()))
+    unique_files = []
+    for path in dict.fromkeys(files):
+        if cancel is not None and cancel.is_set():
+            return [], [], False
+        if path.is_file():
+            unique_files.append(path)
     return unique_roots, unique_files, complete and (windir / "Fonts") in unique_roots
 
 
@@ -161,7 +178,7 @@ def _font_face_metadata(font, path: Path):
     return family, subfamily, weight, font_languages(font)
 
 
-def font_metadata(path: Path):
+def font_metadata(path: Path, cancel=None):
     """Own the stream even when a malformed file causes the fontTools constructor to fail."""
     from fontTools.ttLib import TTCollection, TTFont
 
@@ -170,23 +187,25 @@ def font_metadata(path: Path):
             with TTCollection(stream, lazy=True) as collection:
                 if not collection.fonts:
                     raise ValueError("אוסף הגופנים ריק")
-                return [
-                    (*_font_face_metadata(font, path), index) for index, font in enumerate(collection.fonts)
-                ]
+                metadata = []
+                for index, font in enumerate(collection.fonts):
+                    checkpoint(cancel)
+                    metadata.append((*_font_face_metadata(font, path), index))
+                return metadata
         with TTFont(stream, lazy=True, recalcBBoxes=False, recalcTimestamp=False) as font:
             return [(*_font_face_metadata(font, path), 0)]
 
 
-def extract_collection_faces(src: Path, source_digest: str, faces, *, rebuild=False):
+def extract_collection_faces(
+    src: Path, source_digest: str, faces, *, rebuild=False, cancel=None, cache_root=None
+):
     """Extract each TTC/OTC face into a cached, independently loadable TTF/OTF."""
     from fontTools.ttLib import TTCollection, TTFont
 
-    output_dir = DATA_DIR / "ExtractedFonts" / source_digest
+    output_dir = (cache_root or DATA_DIR) / "ExtractedFonts" / source_digest
     output_dir.mkdir(parents=True, exist_ok=True)
     results = []
     created = []
-    with src.open("rb") as stream:
-        collection = TTCollection(stream, lazy=False)
 
     def valid_file(path, family, expected_outline):
         try:
@@ -199,54 +218,64 @@ def extract_collection_faces(src: Path, source_digest: str, faces, *, rebuild=Fa
         except Exception:
             return False
 
-    try:
-        if len(collection.fonts) != len(faces):
-            raise ValueError("מספר פני הגופן השתנה בין שלבי הקריאה")
-        for index, (family, subfamily, weight, languages, face_index) in enumerate(faces):
-            if face_index != index:
-                raise ValueError("אינדקס פני גופן לא תואם")
-            font = collection.fonts[index]
-            font.recalcTimestamp = False
-            # CFF/CFF2 outlines are OpenType; glyf outlines are TrueType.
-            outline = "CFF2" if "CFF2" in font else ("CFF " if "CFF " in font else "glyf")
-            suffix = ".otf" if outline in {"CFF ", "CFF2"} else ".ttf"
-            filename = f"face-{index:03d}-{safe_name(family)}{suffix}"
-            dest = output_dir / filename
-            temp = output_dir / f".{filename}.tmp{suffix}"
+    checkpoint(cancel)
+    with (
+        src.open("rb") as stream,
+        TTCollection(stream, lazy=True, recalcBBoxes=False, recalcTimestamp=False) as collection,
+    ):
+        try:
+            if len(collection.fonts) != len(faces):
+                raise ValueError("מספר פני הגופן השתנה בין שלבי הקריאה")
+            for index, (family, subfamily, weight, languages, face_index) in enumerate(faces):
+                checkpoint(cancel)
+                if face_index != index:
+                    raise ValueError("אינדקס פני גופן לא תואם")
+                font = collection.fonts[index]
+                font.recalcTimestamp = False
+                # CFF/CFF2 outlines are OpenType; glyf outlines are TrueType.
+                outline = "CFF2" if "CFF2" in font else ("CFF " if "CFF " in font else "glyf")
+                suffix = ".otf" if outline in {"CFF ", "CFF2"} else ".ttf"
+                filename = f"face-{index:03d}-{safe_name(family)}{suffix}"
+                dest = output_dir / filename
+                temp = output_dir / f".{filename}.tmp{suffix}"
 
-            if rebuild or not valid_file(dest, family, outline):
+                if rebuild or not valid_file(dest, family, outline):
+                    try:
+                        temp.unlink(missing_ok=True)
+                        font.save(str(temp))
+                        checkpoint(cancel)
+                        if not valid_file(temp, family, outline):
+                            raise ValueError(f"קובץ הגופן שחולץ אינו תקין: {family}")
+                        if not dest.exists():
+                            created.append(dest)
+                        temp.replace(dest)
+                    finally:
+                        temp.unlink(missing_ok=True)
+                results.append(
+                    (family, subfamily, weight, languages, face_index, dest, file_hash(dest, cancel))
+                )
+
+            # Never associate extracted faces with a source that changed mid-extraction.
+            if file_hash(src, cancel) != source_digest:
+                raise ValueError("קובץ המקור השתנה במהלך חילוץ הגופנים")
+        except Exception:
+            for path in created:
                 try:
-                    temp.unlink(missing_ok=True)
-                    font.save(str(temp))
-                    if not valid_file(temp, family, outline):
-                        raise ValueError(f"קובץ הגופן שחולץ אינו תקין: {family}")
-                    if not dest.exists():
-                        created.append(dest)
-                    temp.replace(dest)
-                finally:
-                    temp.unlink(missing_ok=True)
-            results.append((family, subfamily, weight, languages, face_index, dest, file_hash(dest)))
-
-        # Never associate extracted faces with a source that changed mid-extraction.
-        if file_hash(src) != source_digest:
-            raise ValueError("קובץ המקור השתנה במהלך חילוץ הגופנים")
-    except Exception:
-        for path in created:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-    finally:
-        collection.close()
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
     return results
 
 
 class Database:
-    def __init__(self):
+    def __init__(self, *, preview_dir=None):
+        self.preview_dir = preview_dir
         self.lock = threading.RLock()
         self.favorites_backed_up = False
-        self.conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+        self.conn = sqlite3.connect(
+            ":memory:" if preview_dir else DB_PATH, check_same_thread=False, timeout=30
+        )
         self.conn.row_factory = sqlite3.Row
         with self.conn:
             self.conn.execute("PRAGMA journal_mode=WAL")
@@ -266,14 +295,18 @@ class Database:
             self.conn.execute("""CREATE TABLE IF NOT EXISTS collection_cache (
                 source_digest TEXT PRIMARY KEY, manifest TEXT NOT NULL)""")
 
-    def backup(self):
+    def backup(self, cancel=None):
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
         dest = BACKUP_DIR / f"FontStudioData-{stamp}.sqlite3"
         with self.lock:
             out = sqlite3.connect(dest)
             try:
-                self.conn.backup(out)
-            finally:
+                self.conn.backup(out, pages=256, progress=lambda *_: checkpoint(cancel), sleep=0.03)
+            except (ScanCancelled, sqlite3.Error):
+                out.close()
+                dest.unlink(missing_ok=True)
+                raise
+            else:
                 out.close()
         cfg = BACKUP_DIR / f"settings-{stamp}.json"
         if CONFIG_PATH.exists():
@@ -288,39 +321,30 @@ class Database:
             except OSError:
                 pass
 
-    def catalog(self):
+    def catalog(self, stop=None):
         """Build a snapshot off the UI thread. Searches do not touch SQLite or disk."""
         with self.lock:
-            records = self.conn.execute("""
-                SELECT family, subfamily, weight, languages, path, installed, missing,
+            cursor = self.conn.execute("""
+                SELECT family, subfamily, weight, languages, path, source_path, installed, missing,
                        favorite, added_at, sha256 FROM fonts
                 ORDER BY family COLLATE NOCASE,
                     CASE lower(subfamily) WHEN 'regular' THEN 0 WHEN 'normal' THEN 1
                     WHEN 'book' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
                     subfamily COLLATE NOCASE, path
-            """).fetchall()
+            """)
+            records = []
+            while batch := cursor.fetchmany(512):
+                if stop is not None and stop.is_set():
+                    return []
+                records.extend(batch)
         families = {}
         for record in records:
+            if stop is not None and stop.is_set():
+                return []
             face = dict(record)
             face["search"] = (face["family"] + " " + face["weight"] + " " + face["subfamily"]).casefold()
             families.setdefault(face["family"].casefold(), []).append(face)
-        catalog = []
-        for faces in families.values():
-            installed = sum(face["installed"] for face in faces)
-            missing = sum(face["missing"] for face in faces)
-            catalog.append(
-                dict(
-                    family=faces[0]["family"],
-                    faces=faces,
-                    count=len(faces),
-                    installed=installed,
-                    missing=missing,
-                    installable=sum(not f["missing"] and not f["installed"] for f in faces),
-                    favorite=any(f["favorite"] for f in faces),
-                    latest=max(f["added_at"] for f in faces),
-                )
-            )
-        return catalog
+        return group_families(families.values(), stop)
 
     def toggle_favorite(self, family):
         if not self.favorites_backed_up:
@@ -340,7 +364,7 @@ class Database:
         with self.lock:
             return self.conn.execute("SELECT * FROM fonts WHERE sha256=?", (digest,)).fetchone()
 
-    def cached_faces(self, source_digest):
+    def cached_faces(self, source_digest, cancel=None):
         """Use the complete manifest only when every extracted file still matches its hash."""
         with self.lock:
             entry = self.conn.execute(
@@ -351,9 +375,10 @@ class Database:
         result = []
         try:
             for index, (name, digest) in enumerate(json.loads(entry["manifest"])):
-                dest = DATA_DIR / "ExtractedFonts" / source_digest / Path(name).name
+                checkpoint(cancel)
+                dest = (self.preview_dir or DATA_DIR) / "ExtractedFonts" / source_digest / Path(name).name
                 face = self.lookup(digest)
-                if not face or not dest.is_file() or file_hash(dest) != digest:
+                if not face or not dest.is_file() or file_hash(dest, cancel) != digest:
                     return []
                 result.append(
                     (
@@ -472,6 +497,40 @@ class Database:
             self.conn.close()
 
 
+def group_families(groups, stop=None):
+    catalog = []
+    for faces in groups:
+        if stop is not None and stop.is_set():
+            return []
+        if not faces:
+            continue
+        catalog.append(
+            dict(
+                family=faces[0]["family"],
+                faces=faces,
+                count=len(faces),
+                installed=sum(face["installed"] for face in faces),
+                missing=sum(face["missing"] for face in faces),
+                installable=sum(not f["missing"] and not f["installed"] for f in faces),
+                favorite=any(f["favorite"] for f in faces),
+                latest=max(f["added_at"] for f in faces),
+            )
+        )
+    return catalog
+
+
+def folder_catalog(catalog, matched):
+    """Restrict styles as well as families. Include duplicates already in the library."""
+    return group_families(
+        [
+            dict(face, source_path=matched[face["sha256"]], favorite=group["favorite"])
+            for face in group["faces"]
+            if face["sha256"] in matched
+        ]
+        for group in catalog
+    )
+
+
 def filter_catalog(catalog, query="", favorites=False, language="all", status="all", sort="name"):
     """Match all terms and the script on a single face, retaining family-wide totals."""
     terms = query.casefold().split()
@@ -511,20 +570,23 @@ def filter_catalog(catalog, query="", favorites=False, language="all", status="a
     return result
 
 
-def copy_verified(src, directory, stem, digest, *, created=None):
+def copy_verified(src, directory, stem, digest, *, created=None, cancel=None):
     """Copy via a temporary file. Never overwrite a different font with the same name."""
     suffix = src.suffix.lower()
     for length in (12, 24, 64):
         dest = directory / f"{safe_name(stem)[:90]}-{digest[:length]}{suffix}"
         if dest.exists():
-            if file_hash(dest) == digest:
+            if file_hash(dest, cancel) == digest:
                 return dest
             continue
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
             tmp = Path(temp.name)
         try:
-            shutil.copyfile(src, tmp)
-            if file_hash(tmp) != digest:
+            with src.open("rb") as source, tmp.open("wb") as writer:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    checkpoint(cancel)
+                    writer.write(chunk)
+            if file_hash(tmp, cancel) != digest:
                 raise ValueError("קובץ הגופן השתנה בזמן ההעתקה")
             # On Windows rename is exclusive. Use a hard link for the same property on POSIX.
             if os.name == "nt":
@@ -539,11 +601,18 @@ def copy_verified(src, directory, stem, digest, *, created=None):
     raise FileExistsError("כבר קיים קובץ אחר בשם זה")
 
 
-def read_source(db, src, installed, digest):
+def read_source(db, src, installed, digest, cancel=None):
     if src.suffix.lower() in {".ttc", ".otc"}:
-        cached = db.cached_faces(digest)
+        cached = db.cached_faces(digest, cancel)
         # None denotes a pre-manifest cache. An empty result denotes a failed integrity check.
-        return cached or extract_collection_faces(src, digest, font_metadata(src), rebuild=cached is not None)
+        return cached or extract_collection_faces(
+            src,
+            digest,
+            font_metadata(src, cancel),
+            rebuild=cached is not None,
+            cancel=cancel,
+            cache_root=db.preview_dir,
+        )
     old = db.lookup(digest)
     if old and old["languages"] != "[]":
         family, style, weight = old["family"], old["subfamily"], old["weight"]
@@ -551,17 +620,17 @@ def read_source(db, src, installed, digest):
     else:
         family, style, weight, languages, _ = font_metadata(src)[0]
     dest = src
-    if not installed and not is_within_directory(src, LIBRARY_DIR):
+    if not installed and db.preview_dir is None and not is_within_directory(src, LIBRARY_DIR):
         previous = Path(old["path"]) if old else None
         if (
             previous
             and previous.is_file()
             and is_within_directory(previous, LIBRARY_DIR)
-            and file_hash(previous) == digest
+            and file_hash(previous, cancel) == digest
         ):
             dest = previous
         else:
-            dest = copy_verified(src, LIBRARY_DIR, f"{family} - {style}", digest)
+            dest = copy_verified(src, LIBRARY_DIR, f"{family} - {style}", digest, cancel=cancel)
     return [(family, style, weight, languages, 0, dest, digest)]
 
 
@@ -570,7 +639,7 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
     sources = {}
     verified = {}
     installed_digests = set()
-    result = dict(found=0, imported=0, duplicates=0, skipped=0, errors=[], system_complete=False)
+    result = dict(found=0, imported=0, duplicates=0, skipped=0, errors=[], system_complete=False, matched={})
     system_ok = include_installed
 
     def error(path, exc):
@@ -592,27 +661,34 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
         if root.is_file():
             add(root, installed)
             return
-        for base, dirs, files in os.walk(root, onerror=failed):
-            if cancel.is_set():
-                break
-            dirs[:] = [
-                d
-                for d in dirs
-                if d not in {"System Volume Information", "$RECYCLE.BIN", "Backups", ".git"}
-                and Path(base) / d != DATA_DIR
-                and not (Path(base) / d).is_junction()
-            ]
-            for name in files:
-                if cancel.is_set():
-                    break
-                add(Path(base) / name, installed)
+        # os.walk materializes an entire directory before the first cancellation check.
+        pending = [root]
+        while pending and not cancel.is_set():
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if cancel.is_set():
+                            return
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in {"System Volume Information", "$RECYCLE.BIN", ".git"}:
+                                    subdir = Path(entry.path)
+                                    if subdir != DATA_DIR and not subdir.is_junction():
+                                        pending.append(subdir)
+                            elif entry.is_file() and entry.name.lower().endswith(tuple(EXTENSIONS)):
+                                add(Path(entry.path), installed)
+                        except OSError as exc:
+                            failed(exc)
+            except OSError as exc:
+                failed(exc)
 
     for root in dict.fromkeys(roots):
         if cancel.is_set():
             break
         discover(Path(root), False)
     if include_installed and not cancel.is_set():
-        folders, registered, registry_ok = windows_installed_font_locations()
+        folders, registered, registry_ok = windows_installed_font_locations(cancel)
         system_ok = system_ok and registry_ok and bool(folders)
         for folder in folders:
             if cancel.is_set():
@@ -628,15 +704,19 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
         if cancel.is_set():
             break
         try:
-            digest = file_hash(src)
+            digest = file_hash(src, cancel)
             verified[src] = digest
-            records = read_source(db, src, is_installed, digest)
+            records = read_source(db, src, is_installed, digest, cancel)
             collection = src.suffix.lower() in {".ttc", ".otc"}
             added = db.store(records, src, is_installed, digest if collection else None)
+            if not reconcile:
+                result["matched"].update((record[-1], str(src)) for record in records)
             if is_installed:
                 installed_digests.update(record[-1] for record in records)
             result["imported"] += added
             result["duplicates"] += len(records) - added
+        except ScanCancelled:
+            break
         except sqlite3.Error:
             raise
         except Exception as exc:
@@ -644,7 +724,11 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
                 system_ok = False
             error(src, exc)
         if i == total or time.monotonic() - last >= 0.08:
-            progress(i, total, f"נבדקו {i:,} מתוך {total:,} קבצים  ·  נוספו {result['imported']:,} גופנים")
+            progress(
+                i,
+                total,
+                f"נבדקו {i:,} מתוך {total:,} קבצים  ·  נמצאו {result['imported'] + result['duplicates']:,} גופנים",
+            )
             last = time.monotonic()
     if reconcile and not cancel.is_set():
         db.reconcile(verified, installed_digests if system_ok else None, cancel)
