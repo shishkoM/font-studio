@@ -1,0 +1,409 @@
+"""Exercise imports, matching, selection and window lifetime without touching a user library."""
+
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import TTCollection, TTFont
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+import font_library as lib
+import font_studio as ui
+
+
+def build_font(path, family="Studio Test", style="Regular", codepoint=0x05D0):
+    """Small genuine fonts, independent of the OS and local font collection."""
+    builder = FontBuilder(1000, isTTF=True)
+    glyphs = [".notdef", "letter"]
+    builder.setupGlyphOrder(glyphs)
+    builder.setupCharacterMap({codepoint: "letter"})
+    pen = TTGlyphPen(None)
+    pen.moveTo((80, 0))
+    pen.lineTo((80, 650))
+    pen.lineTo((440, 0))
+    pen.closePath()
+    builder.setupGlyf({"letter": pen.glyph(), ".notdef": TTGlyphPen(None).glyph()})
+    builder.setupHorizontalMetrics({name: (530, 0) for name in glyphs})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable(
+        {
+            "familyName": family,
+            "styleName": style,
+            "fullName": family + " " + style,
+            "psName": family.replace(" ", "") + "-" + style,
+        }
+    )
+    builder.setupOS2(usWeightClass=700 if style == "Bold" else 400)
+    builder.setupPost()
+    builder.save(path)
+    return path
+
+
+class LibraryCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        data = self.root / "data"
+        self.library = self.root / "library"
+        self.library.mkdir()
+        backups = data / "Backups"
+        backups.mkdir(parents=True)
+        self.config = data / "settings.json"
+        self.enterContext(
+            patch.multiple(
+                lib,
+                DATA_DIR=data,
+                LIBRARY_DIR=self.library,
+                DB_PATH=data / "fonts.db",
+                BACKUP_DIR=backups,
+                CONFIG_PATH=self.config,
+            )
+        )
+        self.enterContext(patch.multiple(ui, CONFIG_PATH=self.config, LIBRARY_DIR=self.library))
+        self.db = lib.Database()
+        self.addCleanup(self.db.close)
+        self.regular = build_font(self.root / "א תו.ttf")
+        self.bold = build_font(self.root / "bold.ttf", style="Bold", codepoint=65)
+        self.other = build_font(self.root / "other.ttf", family="Other")
+        self.cancel = threading.Event()
+
+    def scan(self, *paths, **options):
+        return lib.scan_fonts(self.db, paths, self.cancel, lambda *args: None, **options)
+
+    def filtered(self, *args, **kwargs):
+        return lib.filter_catalog(self.db.catalog(), *args, **kwargs)
+
+
+class ImportTests(LibraryCase):
+    def test_search_and_language_choose_same_face(self):
+        self.assertEqual(self.scan(self.bold, self.regular)["imported"], 2)
+        self.assertEqual(self.filtered()[0]["preview_subfamily"], "Regular")
+        self.assertEqual(self.filtered("studio 700", language="en")[0]["preview_subfamily"], "Bold")
+        self.assertFalse(self.filtered("Bold", language="he"))
+        self.assertFalse(self.filtered("%"))
+        self.assertFalse(self.filtered("_"))
+        self.db.mark_installed(lib.file_hash(self.regular))
+        row = self.filtered("Regular")[0]
+        self.assertEqual((row["installed"], row["count"], row["installable"]), (1, 2, 1))
+        self.assertEqual(row["preview_subfamily"], "Regular")
+        self.assertTrue(self.filtered(status="partial"))
+        self.assertTrue(self.filtered(status="available"))
+        self.assertFalse(self.filtered(status="installed"))
+
+    def test_reimport_repairs_missing_and_preserves_family_favorite(self):
+        self.scan(self.regular)
+        self.db.toggle_favorite("Studio Test")
+        row = self.filtered()[0]
+        Path(row["path"]).unlink()
+        self.scan(self.library, reconcile=True)
+        self.assertIsNone(self.filtered(status="missing")[0]["path"])
+        result = self.scan(self.regular, self.bold)
+        self.assertEqual((result["duplicates"], result["imported"]), (1, 1))
+        self.assertFalse(self.filtered(status="missing"))
+        self.assertTrue(all(f["favorite"] for f in self.filtered(favorites=True)[0]["faces"]))
+
+    def test_legacy_path_duplicate_and_changed_content(self):
+        self.scan(self.regular)
+        dest = Path(self.filtered()[0]["path"])
+        moved = dest.rename(self.library / "legacy.ttf")
+        self.scan(self.library, reconcile=True)
+        self.assertEqual(self.filtered()[0]["path"], str(moved))
+        with patch.object(lib, "font_metadata", side_effect=AssertionError("should reuse metadata")):
+            self.assertEqual(self.scan(self.regular)["duplicates"], 1)
+        self.assertEqual(list(self.library.iterdir()), [moved])
+        moved.write_bytes(self.other.read_bytes())
+        self.scan(self.library, reconcile=True)
+        self.assertEqual(self.filtered(status="missing")[0]["family"], "Studio Test")
+        self.assertEqual(self.filtered("other")[0]["path"], str(moved))
+
+    def test_broken_file_does_not_block_good_file(self):
+        bad = self.root / "bad.ttf"
+        bad.write_bytes(b"not a font")
+        result = self.scan(bad, self.regular, self.regular)
+        self.assertEqual((result["found"], result["skipped"], result["imported"]), (2, 1, 1))
+        self.assertIn("bad.ttf", result["errors"][0])
+
+    def test_copy_collision_and_source_change(self):
+        digest = lib.file_hash(self.regular)
+        occupied = self.library / f"font-{digest[:12]}.ttf"
+        occupied.write_bytes(b"existing")
+        dest = lib.copy_verified(self.regular, self.library, "font", digest)
+        self.assertNotEqual(dest, occupied)
+        self.assertEqual(occupied.read_bytes(), b"existing")
+        with self.assertRaises(ValueError):
+            lib.copy_verified(self.other, self.library, "changed", digest)
+        self.assertEqual(len(list(self.library.iterdir())), 2)
+
+    def test_collection_cache_and_move(self):
+        collection = TTCollection()
+        collection.fonts = [TTFont(path) for path in (self.regular, self.bold)]
+        path = self.root / "collection.ttc"
+        collection.save(path)
+        collection.close()
+        self.assertEqual(self.scan(path)["imported"], 2)
+        with patch.object(lib, "font_metadata", side_effect=AssertionError("expected the manifest cache")):
+            self.assertEqual(self.scan(path)["duplicates"], 2)
+        original = self.filtered()[0]
+        cached = Path(original["path"])
+        cached.write_bytes(self.bold.read_bytes())
+        self.assertEqual(self.scan(path)["duplicates"], 2)
+        self.assertEqual(lib.file_hash(cached), original["digest"])
+        self.assertEqual(original["count"], 2)
+        for face in original["faces"]:
+            self.assertTrue(Path(face["path"]).is_file())
+            self.assertTrue(face["path"].endswith(".ttf"))
+        new_root = self.root / "new"
+        new_root.mkdir()
+        (lib.DATA_DIR / "ExtractedFonts").rename(new_root / "ExtractedFonts")
+        with patch.object(lib, "DATA_DIR", new_root):
+            self.scan(self.library, reconcile=True)
+        self.assertTrue(Path(self.filtered()[0]["path"]).is_relative_to(new_root))
+
+    def test_older_schema_keeps_existing_favorite(self):
+        with self.db.conn:
+            self.db.conn.execute("ALTER TABLE fonts DROP COLUMN languages")
+            self.db.conn.execute("DROP TABLE collection_cache")
+            self.db.conn.execute(
+                """INSERT INTO fonts(family,subfamily,weight,path,sha256,size,added_at,favorite)
+                VALUES('Studio Test','Regular','Regular (400)','old.ttf',?,15,0,1)""",
+                (lib.file_hash(self.regular),),
+            )
+        self.db.close()
+        self.db = lib.Database()
+        self.addCleanup(self.db.close)
+        self.assertEqual(self.scan(self.regular)["duplicates"], 1)
+        self.assertEqual(len(self.filtered(language="he", favorites=True)), 1)
+
+    def test_failed_registry_write_cleans_only_new_copy(self):
+        import ctypes
+        import sys
+        from unittest.mock import MagicMock
+
+        self.scan(self.regular)
+        face = self.filtered()[0]["faces"][0]
+        registry = MagicMock()
+        registry.QueryValueEx.side_effect = FileNotFoundError()
+        registry.SetValueEx.side_effect = PermissionError("denied")
+        with (
+            patch.dict(sys.modules, winreg=registry),
+            patch.dict(os.environ, LOCALAPPDATA=str(self.root)),
+            patch.object(ctypes, "windll", Mock(), create=True),
+        ):
+            with self.assertRaises(PermissionError):
+                lib.install_windows_font(face)
+            dest = Path(registry.SetValueEx.call_args.args[-1])
+            self.assertFalse(dest.exists())
+            dest.write_bytes(self.regular.read_bytes())
+            with self.assertRaises(PermissionError):
+                lib.install_windows_font(face)
+            self.assertTrue(dest.exists())
+            self.assertTrue(Path(face["path"]).is_file())
+
+    def test_rollback_on_second_face_error(self):
+        path = self.regular
+        first = (*lib.font_metadata(path)[0], path, lib.file_hash(path))
+        second = (*lib.font_metadata(self.bold)[0], self.root / "absent.ttf", "bad")
+        with self.assertRaises(FileNotFoundError):
+            self.db.store([first, second], path, False)
+        self.assertEqual(self.db.catalog(), [])
+
+    def test_cancellation_and_incomplete_system_scan_preserve_installed_flags(self):
+        self.scan(self.regular)
+        self.db.mark_installed(lib.file_hash(self.regular))
+        folder = self.root / "system"
+        folder.mkdir()
+        self.cancel.set()
+        result = self.scan(self.library, reconcile=True, include_installed=True)
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(result["system_complete"])
+        self.cancel.clear()
+        with patch.object(lib, "windows_installed_font_locations", return_value=([folder], [], False)):
+            self.scan(self.library, reconcile=True, include_installed=True)
+        self.assertTrue(self.filtered(status="installed"))
+        with patch.object(lib, "windows_installed_font_locations", return_value=([folder], [], True)):
+            self.scan(self.library, reconcile=True, include_installed=True)
+        self.assertFalse(self.filtered(status="installed"))
+
+    def test_registered_file_does_not_mark_its_neighbors_installed(self):
+        folder = self.root / "system"
+        folder.mkdir()
+        self.scan(self.regular)
+        path = self.filtered()[0]["path"]
+        with patch.object(
+            lib, "windows_installed_font_locations", return_value=([folder], [self.regular], True)
+        ):
+            result = self.scan(self.library, reconcile=True, include_installed=True)
+        self.assertTrue(result["system_complete"])
+        self.assertEqual(self.filtered(status="installed")[0]["path"], path)
+        self.assertFalse(self.filtered("Other"))
+
+    def test_backup_contains_committed_wal_rows_and_limits_both_files(self):
+        self.scan(self.regular)
+        self.config.write_text("{}")
+        for _ in range(22):
+            self.db.backup()
+        dbs = list(lib.BACKUP_DIR.glob("*.sqlite3"))
+        self.assertEqual(len(dbs), 20)
+        self.assertEqual(len(list(lib.BACKUP_DIR.glob("*.json"))), 20)
+        backup = sqlite3.connect(dbs[0])
+        self.addCleanup(backup.close)
+        self.assertEqual(backup.execute("SELECT COUNT(*) FROM fonts").fetchone()[0], 1)
+
+    def test_install_checks_hash_and_does_not_replace_unrelated_registration(self):
+        import ctypes
+        import sys
+        from unittest.mock import MagicMock
+
+        self.scan(self.regular)
+        face = self.filtered()[0]["faces"][0]
+        registry = MagicMock()
+        registry.QueryValueEx.side_effect = [(str(self.other), 1), FileNotFoundError()]
+        with (
+            patch.dict(sys.modules, winreg=registry),
+            patch.dict(os.environ, LOCALAPPDATA=str(self.root)),
+            patch.object(ctypes, "windll", Mock(), create=True),
+        ):
+            lib.install_windows_font(face)
+            args = registry.SetValueEx.call_args.args
+            self.assertIn(face["sha256"][:12], args[1])
+            self.assertEqual(lib.file_hash(Path(args[-1])), face["sha256"])
+            Path(face["path"]).write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                lib.install_windows_font(face)
+            self.assertEqual(registry.SetValueEx.call_count, 1)
+
+
+class WindowTests(LibraryCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+        cls.app.setLayoutDirection(Qt.RightToLeft)
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertTrue(condition())
+
+    def open_window(self):
+        self.scan(self.regular, self.bold, self.other)
+        self.win = ui.FontStudio()
+        self.addCleanup(self.win.close)
+        self.win.show()
+        self.wait_until(lambda: not self.win.busy)
+        self.win.maintenance.stop()
+
+    def click(self, key):
+        index = self.win.model.index(0)
+        box = ui.FamilyDelegate.areas(self.win.list.visualRect(index))[key]
+        QTest.mouseClick(self.win.list.viewport(), Qt.LeftButton, pos=box.center())
+
+    def test_selection_across_searches_and_preview_dialogs(self):
+        self.open_window()
+        w = self.win
+        self.click("check")
+        w.search.setText("bold")
+        self.wait_until(lambda: w.model.rowCount() == 1)
+        self.click("check")
+        self.click("favorite")
+        self.assertEqual(len(w.chosen), 2)
+        self.assertTrue(w.compare_btn.isEnabled())
+        w.preview_text.setText("<b>אב</b>")
+        dialog = ui.CompareDialog(w, list(w.chosen.values()))
+        self.assertEqual(len(dialog.samples), 2)
+        for _, label in dialog.samples:
+            self.assertEqual(label.textFormat(), Qt.PlainText)
+            self.assertEqual(label.text(), w.preview_text.text())
+        live = ui.TryDialog(w, w.model.items[0])
+        self.assertIn("Bold", live.weight.currentText())
+        self.assertEqual(live.text.toPlainText(), w.preview_text.text())
+        w.reset_filters()
+        self.assertEqual(len(w.list.selectedIndexes()), 2)
+        w.clear_selection()
+        self.assertFalse(w.chosen)
+        w.favorites.click()
+        self.assertEqual(w.model.rowCount(), 1)
+
+    def test_zoom_dark_mode_filter_reset_and_settings_recovery(self):
+        self.config.write_text('{"preview_size":"bad", "preview_color":"invalid", "last_system_scan":"?"}')
+        self.open_window()
+        w = self.win
+        self.assertEqual(w.preview_slider.value(), 28)
+        w.resize(850, 570)
+        w.preview_slider.setValue(64)
+        w.change_theme()
+        w.grab()
+        box = w.list.visualRect(w.model.index(0))
+        self.assertGreater(box.height(), 96)
+        areas = ui.FamilyDelegate.areas(box)
+        self.assertFalse(areas["preview"].intersects(areas["meta"]))
+        self.assertFalse(areas["preview"].intersects(areas["favorite"]))
+        self.assertNotEqual(w.preview_color(), ui.DEFAULT_SETTINGS["preview_color"])
+        w.status.setCurrentIndex(1)
+        self.assertEqual(w.stack.currentIndex(), 1)
+        w.empty_button.click()
+        self.assertEqual(w.model.rowCount(), 2)
+        w.close()
+        self.assertEqual(ui.load_settings()["preview_size"], 64)
+
+    def test_startup_uses_current_query_not_stale_worker_controls(self):
+        self.scan(self.regular, self.other)
+        window = ui.FontStudio()
+        self.addCleanup(window.close)
+        window.search.setText("other")
+        window.show()
+        self.wait_until(lambda: not window.busy)
+        self.assertEqual([r["family"] for r in window.model.items], ["Other"])
+
+    def test_cancelled_scan_not_recorded_as_success(self):
+        self.open_window()
+        self.win.scan_done(
+            (
+                dict(
+                    cancelled=True,
+                    automatic=True,
+                    reconcile=True,
+                    system_complete=False,
+                    imported=0,
+                    duplicates=0,
+                    skipped=0,
+                ),
+                self.db.catalog(),
+            )
+        )
+        self.assertEqual(self.win.settings["last_system_scan"], 0)
+        self.assertFalse(self.win.settings["last_scan_done"])
+
+    def test_close_while_scanning_waits_for_worker(self):
+        self.open_window()
+        started = threading.Event()
+
+        def work(db, roots, cancel, progress, **kwargs):
+            started.set()
+            cancel.wait(3)
+            db.catalog()
+            return {}
+
+        with patch.object(ui, "scan_fonts", work):
+            self.win.run_scan([self.library], automatic=True)
+            self.wait_until(started.is_set)
+            self.assertFalse(self.win.close())
+            self.wait_until(lambda: not self.win.isVisible())
+            self.assertIsNone(self.win.db)
+
+
+if __name__ == "__main__":
+    unittest.main()
