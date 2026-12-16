@@ -5,7 +5,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $Executable).Path
-$work = Join-Path ([IO.Path]::GetTempPath()) ("fontstudio-" + [guid]::NewGuid())
+$temporary = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$work = Join-Path $temporary ("fontstudio-" + [guid]::NewGuid())
 $fonts = Join-Path $work "גופנים לבדיקה"
 $sub = Join-Path $fonts "תיקיית משנה"
 $exe = Join-Path $work "FontStudio.exe"
