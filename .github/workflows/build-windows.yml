@@ -52,6 +52,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 6
         run: ./tests/check_windows.ps1 -Executable ./dist/FontStudio.exe
+      - name: Verify per-user installation and all weights after restarting the EXE
+        timeout-minutes: 6
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/check_install_windows.py ./dist/FontStudio.exe
       - name: Publish EXE to GitHub Release
         uses: softprops/action-gh-release@v2
         with:

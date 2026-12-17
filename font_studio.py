@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
     QObject,
+    QPoint,
     QRect,
     QRunnable,
     QSignalBlocker,
@@ -37,9 +38,11 @@ from PySide6.QtGui import (
     QIcon,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
+    QPolygon,
     QShortcut,
 )
 from PySide6.QtWidgets import (
@@ -115,12 +118,13 @@ DEFAULT_SETTINGS = {
     "sample_mode": "משפט",
     "preview_text": "",
     "theme": "בהירה",
-    "preview_color": "#4e3a98",
-    "dark_preview_color": "#cfbfff",
+    "preview_color": "#222843",
+    "dark_preview_color": "#f3f4ff",
     "last_scan_done": False,
     "last_system_scan": 0,
     "language": "all",
     "last_folder": "",
+    "sidebar": True,
 }
 
 
@@ -185,8 +189,10 @@ class FontListModel(QAbstractListModel):
         if role == self.FamilyRole:
             return item
         if role == Qt.ItemDataRole.DisplayRole:
-            return item["family"]
+            return item.get("weight", item["family"])
         if role == Qt.ItemDataRole.AccessibleDescriptionRole:
+            if "subfamily" in item:
+                return "מותקן" if item["installed"] else "חסר" if item["missing"] else "זמין להתקנה"
             return f"{item['preview_subfamily']} · {status_text(item)}"
 
     def replace(self, items):
@@ -259,8 +265,125 @@ class PreviewFonts:
             self._evict_oldest()
 
 
+def sorted_faces(row):
+    def key(face):
+        number = face["weight"].rpartition("(")[-1].rstrip(")")
+        return (
+            int(number) if number.isdecimal() else 400,
+            face["subfamily"].casefold() not in ("regular", "normal", "book"),
+            face["subfamily"].casefold(),
+        )
+
+    return sorted(row["faces"], key=key)
+
+
+def preview_sample(owner, p, box, face, size):
+    font = owner.fonts.get(face, size) if not face.get("missing") or "digest" in face else None
+    if not font:
+        return False
+    sample = owner.sample_text(face)
+    rtl = any("\u0590" <= ch <= "\u08ff" for ch in sample)
+    p.setFont(font)
+    p.setPen(QColor(owner.preview_color()))
+    p.drawText(
+        box,
+        Qt.AlignVCenter
+        | Qt.AlignRight
+        | Qt.AlignAbsolute
+        | Qt.TextSingleLine
+        | (Qt.TextForceRightToLeft if rtl else Qt.TextForceLeftToRight),
+        QFontMetrics(font).elidedText(sample, Qt.ElideRight, box.width()),
+    )
+    return True
+
+
+def glyph(p, name, box, color, filled=False):
+    """Draw scalable monochrome controls without depending on a symbol font."""
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    p.translate(box.x(), box.y())
+    p.scale(box.width() / 24, box.height() / 24)
+    p.setPen(QPen(QColor(color), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(QColor(color) if filled else Qt.NoBrush)
+
+    def line(*points):
+        p.drawPolyline(QPolygon([QPoint(*xy) for xy in points]))
+
+    if name == "star":
+        p.drawPolygon(
+            QPolygon(
+                [
+                    QPoint(*pt)
+                    for pt in [
+                        (12, 2),
+                        (15, 9),
+                        (22, 10),
+                        (17, 15),
+                        (18, 22),
+                        (12, 18),
+                        (6, 22),
+                        (7, 15),
+                        (2, 10),
+                        (9, 9),
+                    ]
+                ]
+            )
+        )
+    elif name == "all":
+        for x in (3, 14):
+            for y in (3, 14):
+                p.drawRoundedRect(QRect(x, y, 7, 7), 1, 1)
+    elif name in ("check", "partial", "alert"):
+        p.drawEllipse(QRect(2, 2, 20, 20))
+        if name == "partial":
+            p.setBrush(QColor(color))
+            p.drawPie(QRect(5, 5, 14, 14), 90 * 16, 180 * 16)
+        elif name == "check":
+            line((7, 12), (11, 16), (17, 9))
+        else:
+            p.drawLine(12, 7, 12, 13)
+            p.drawPoint(12, 17)
+    elif name == "down":
+        line((12, 3), (12, 15))
+        line((7, 10), (12, 15), (17, 10))
+        line((3, 16), (3, 20), (21, 20), (21, 16))
+    elif name == "folder":
+        line((2, 19), (2, 5), (9, 5), (11, 7), (20, 7), (20, 10))
+        line((2, 19), (5, 10), (22, 10), (19, 19), (2, 19))
+    elif name == "plus":
+        p.drawLine(4, 12, 20, 12)
+        p.drawLine(12, 4, 12, 20)
+    elif name == "refresh":
+        p.drawArc(QRect(4, 4, 16, 16), 165 * 16, -290 * 16)
+        line((3, 5), (3, 11), (9, 11))
+    elif name == "theme":
+        path = QPainterPath()
+        path.moveTo(20, 15)
+        path.cubicTo(12, 18, 6, 10, 10, 3)
+        path.cubicTo(-3, 7, 6, 29, 20, 15)
+        p.drawPath(path)
+    elif name == "search":
+        p.drawEllipse(QRect(3, 3, 14, 14))
+        p.drawLine(15, 15, 21, 21)
+    elif name == "chevron":
+        line((15, 6), (9, 12), (15, 18))
+    elif name == "menu":
+        p.drawRoundedRect(QRect(2, 4, 20, 16), 2, 2)
+        p.drawLine(15, 4, 15, 20)
+    p.restore()
+
+
+def symbol(name, color):
+    pix = QPixmap(40, 40)
+    pix.fill(Qt.transparent)
+    with QPainter(pix) as painter:
+        glyph(painter, name, pix.rect(), color)
+    pix.setDevicePixelRatio(2)
+    return QIcon(pix)
+
+
 class FamilyDelegate(QStyledItemDelegate):
-    """Compute paint and hit areas together, including after a zoom or resize."""
+    """Keep metadata on one line so the sample gets the full width of the list."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -268,44 +391,45 @@ class FamilyDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         px = self.owner.preview_slider.value() * self.owner.logicalDpiY() / 72
-        return QSize(650, max(96, int(px * 1.65) + 24))
+        return QSize(550, max(102, int(px * 1.55) + 55))
 
     @staticmethod
     def areas(rect):
-        cy = rect.center().y()
-        left = rect.left() + 14
-        meta_width = max(165, min(240, rect.width() // 5))
-        edge = rect.right() - meta_width - 52
+        y = rect.y() + 10
+        left = rect.left() + 16
+        right = rect.right() - 16
+        styles = left + 218
         return {
-            "try": QRect(left, cy - 17, 70, 34),
-            "install": QRect(left + 78, cy - 17, 76, 34),
-            "favorite": QRect(left + 162, cy - 17, 34, 34),
-            "preview": QRect(left + 212, rect.top() + 6, edge - left - 228, rect.height() - 12),
-            "meta": QRect(edge + 12, cy - 34, meta_width - 10, 68),
-            "check": QRect(rect.right() - 42, cy - 16, 32, 32),
+            "install": QRect(left, y, 104, 30),
+            "try": QRect(left + 109, y, 66, 30),
+            "favorite": QRect(left + 178, y, 32, 30),
+            "styles": QRect(styles, y, 112, 30),
+            "meta": QRect(styles + 120, y, right - styles - 156, 30),
+            "check": QRect(right - 28, y, 32, 30),
+            "preview": QRect(left, y + 32, right - left - 34, rect.height() - 50),
         }
 
     def paint(self, painter, option, index):
         row = index.data(FontListModel.FamilyRole)
-        if not row:
-            return
-        painter.save()
-        try:
-            self.draw_row(painter, option, row)
-        finally:
-            painter.restore()
+        if row:
+            painter.save()
+            try:
+                self.draw_row(painter, option, row)
+            finally:
+                painter.restore()
 
     def draw_row(self, p, option, row):
         c = self.owner.colors
-        rect = option.rect.adjusted(1, 4, -1, -4)
-        p.setClipRect(rect)
-        areas = self.areas(option.rect)
+        rect = option.rect
+        a = self.areas(rect)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(c["accent"] if selected else c["line"]), 1))
-        p.setBrush(QColor(c["tint"] if selected else c["hover"] if hovered else c["card"]))
-        p.drawRoundedRect(rect, 12, 12)
+        p.setClipRect(rect)
+        p.fillRect(rect, QColor(c["tint"] if selected else c["hover"] if hovered else c["card"]))
+        p.fillRect(rect.left() + 16, rect.bottom(), rect.width() - 32, 1, QColor(c["line"]))
+        if selected:
+            p.fillRect(rect.right() - 2, rect.top(), 3, rect.height(), QColor(c["accent"]))
+        p.setRenderHint(QPainter.Antialiasing)
 
         def label(box, text, size, color, bold=False, center=False):
             font = QFont(self.owner.font())
@@ -316,68 +440,80 @@ class FamilyDelegate(QStyledItemDelegate):
             align = Qt.AlignCenter if center else Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute
             p.drawText(box, align, QFontMetrics(font).elidedText(text, Qt.ElideRight, box.width()))
 
-        check = areas["check"].adjusted(7, 7, -7, -7)
-        p.setPen(QPen(QColor(c["accent"] if selected else c["sub"]), 1))
+        def hot(name):
+            return hovered and a[name].contains(self.owner.list.pointer)
+
+        def chip(box, color):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawRoundedRect(box, 7, 7)
+
+        check = a["check"].adjusted(7, 6, -7, -6)
+        p.setPen(QPen(QColor(c["accent"] if selected or hot("check") else c["edge"]), 1.4))
         p.setBrush(QColor(c["accent"] if selected else c["card"]))
         p.drawRoundedRect(check, 5, 5)
         if selected:
-            label(check, "✓", 14, c["on_accent"], True, True)
-        meta = areas["meta"]
-        x, y, w = meta.x(), meta.y(), meta.width()
-        label(QRect(x, y, w, 24), row["family"], 16, c["ink"], True)
+            p.setPen(QPen(QColor(c["on_accent"]), 1.8, Qt.SolidLine, Qt.RoundCap))
+            x, y = check.left(), check.top()
+            p.drawLine(x + 4, y + 9, x + 8, y + 13)
+            p.drawLine(x + 8, y + 13, x + 14, y + 5)
+
+        label(a["meta"], row["family"], 16, c["ink"], True)
         count = row["count"]
         styles = "סגנון אחד" if count == 1 else f"{count} סגנונות"
-        label(QRect(x, y + 25, w, 20), f"{styles}  ·  \u2066{row['preview_subfamily']}\u2069", 13, c["sub"])
-        status_color = c["warn"] if row["missing"] else c["success"] if row["installed"] else c["sub"]
-        label(QRect(x, y + 47, w, 20), status_text(row), 12, status_color, True)
-        p.setPen(QColor(c["line"]))
-        p.drawLine(x - 12, y + 5, x - 12, y + 63)
-
-        box = areas["preview"]
-        if self.owner.preview_dir:
-            box.setLeft(areas["try"].right() + 15)
-        font = self.owner.fonts.get(row, self.owner.preview_slider.value())
-        if font:
-            sample = self.owner.sample_text(row)
-            text = QFontMetrics(font).elidedText(sample, Qt.ElideRight, box.width())
-            p.setFont(font)
-            p.setPen(QColor(self.owner.preview_color()))
-            p.drawText(
-                box,
-                Qt.AlignVCenter
-                | Qt.AlignRight
-                | Qt.AlignAbsolute
-                | Qt.TextSingleLine
-                | (
-                    Qt.TextForceRightToLeft
-                    if any("\u0590" <= ch <= "\u08ff" for ch in sample)
-                    else Qt.TextForceLeftToRight
-                ),
-                text,
-            )
-        else:
-            label(box, "קובץ התצוגה חסר" if not row["path"] else "לא ניתן להציג את הגופן", 14, c["warn"])
-
-        for name, title in (("try", "התנסות"), ("install", "התקנה")):
-            if self.owner.preview_dir and name != "try":
-                return
-            active = bool(font) if name == "try" else bool(row["installable"])
-            if name == "install" and not active:
-                title = "מותקן" if row["installed"] == count else "חסר"
-            action = areas[name]
-            hot = hovered and action.contains(self.owner.list.pointer)
-            p.setPen(QColor(c["accent"] if hot and active else c["line"]))
-            p.setBrush(QColor(c["tint"] if active and (name == "try" or hot) else c["card"]))
-            p.drawRoundedRect(action, 8, 8)
-            label(action, title, 13, c["accent"] if active else c["sub"], True, True)
+        if hot("styles"):
+            chip(a["styles"], c["tint"])
         label(
-            areas["favorite"],
-            "★" if row["favorite"] else "☆",
-            23,
-            c["gold"] if row["favorite"] else c["sub"],
-            False,
+            a["styles"].adjusted(10, 0, 0, 0),
+            styles,
+            13,
+            c["accent"] if hot("styles") else c["sub"],
+            True,
             True,
         )
+        glyph(p, "chevron", QRect(a["styles"].x() + 7, a["styles"].y() + 8, 14, 14), c["sub"])
+        if not preview_sample(self.owner, p, a["preview"], row, self.owner.preview_slider.value()):
+            label(
+                a["preview"],
+                "קובץ התצוגה חסר" if not row["path"] else "לא ניתן להציג את הגופן",
+                14,
+                c["warn"],
+            )
+
+        label(a["try"], "התנסות", 13, c["accent"] if hot("try") else c["sub"], True, True)
+        if not self.owner.preview_dir:
+            favorite = row["favorite"]
+            glyph(
+                p,
+                "star",
+                a["favorite"].adjusted(6, 5, -6, -5),
+                c["gold"] if favorite or hot("favorite") else c["sub"],
+                favorite,
+            )
+        group = row.get("whole", row)
+        box = a["install"]
+        if group["installed"] == group["count"]:
+            glyph(p, "check", box.adjusted(71, 6, -15, -6), c["success"])
+            label(box.adjusted(0, 0, -16, 0), "מותקן", 13, c["success"], True, True)
+        elif group["installable"] and not self.owner.preview_dir:
+            active = hot("install")
+            chip(box, c["accent"] if active else c["action"])
+            color = c["on_accent"] if active else c["accent"]
+            text = f"השלמה ({group['installable']})" if group["installed"] else "התקנה"
+            if group["installed"]:
+                label(box, text, 13, color, True, True)
+            else:
+                glyph(p, "down", box.adjusted(70, 6, -16, -6), color)
+                label(box.adjusted(0, 0, -16, 0), text, 13, color, True, True)
+        else:
+            label(
+                box,
+                "חסר קובץ" if group["missing"] else status_text(group),
+                12,
+                c["warn"] if group["missing"] else c["sub"],
+                False,
+                True,
+            )
 
 
 class FamilyList(QListView):
@@ -403,7 +539,9 @@ class FamilyList(QListView):
         if index.isValid():
             areas = FamilyDelegate.areas(self.visualRect(index))
             for key in (
-                ("check", "try") if self.owner.preview_dir else ("check", "try", "install", "favorite")
+                ("check", "try", "styles")
+                if self.owner.preview_dir
+                else ("check", "try", "install", "favorite", "styles")
             ):
                 if areas[key].contains(pos):
                     return index, key
@@ -443,7 +581,7 @@ class FamilyList(QListView):
             self.owner.toggle_favorite(row)
         elif key == "try":
             self.owner.try_family(row)
-        elif key == "install" and row["installable"]:
+        elif key in ("install", "styles"):
             self.owner.install_family(row)
 
     def viewportEvent(self, event):
@@ -458,9 +596,8 @@ class FamilyList(QListView):
                     "favorite": "הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים",
                     "check": "סימון להשוואה או ביטול הסימון",
                     "try": "התנסות בגופן · Enter",
-                    "install": f"התקנת {row['installable']} משקלים זמינים"
-                    if row["installable"]
-                    else status_text(row),
+                    "styles": "תצוגת משקלים ומצב ההתקנה · F8",
+                    "install": status_text(row.get("whole", row)) + " · הצגת המשקלים להתקנה",
                 }
                 QToolTip.showText(
                     event.globalPos(),
@@ -512,7 +649,7 @@ class TryDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("משקל"))
         self.weight = ComboBox()
-        for face in row["faces"]:
+        for face in sorted_faces(row):
             if not face["missing"]:
                 self.weight.addItem(face["weight"], face)
                 if face["sha256"] == row["digest"]:
@@ -552,6 +689,126 @@ class TryDialog(QDialog):
         if font:
             self.text.setFont(font)
             self.text.document().setDefaultFont(font)
+
+
+class WeightDelegate(QStyledItemDelegate):
+    """Render only visible styles, even for large collections."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+
+    def sizeHint(self, option, index):
+        return QSize(490, 82)
+
+    def paint(self, p, o, index):
+        face = index.data(FontListModel.FamilyRole)
+        c = self.owner.colors
+        box = o.rect
+        p.save()
+        p.setClipRect(box)
+        p.fillRect(box, QColor(c["tint"] if o.state & QStyle.State_Selected else c["card"]))
+        p.fillRect(box.left() + 14, box.bottom(), box.width() - 28, 1, QColor(c["line"]))
+        head = box.adjusted(16, 7, -16, -51)
+        font = QFont(self.owner.font())
+        font.setPixelSize(14)
+        font.setWeight(QFont.DemiBold)
+        p.setFont(font)
+        p.setPen(QColor(c["ink"]))
+        p.drawText(
+            head,
+            Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute,
+            QFontMetrics(font).elidedText(face["weight"], Qt.ElideRight, head.width() - 150),
+        )
+        status, color = (
+            ("מותקן", "success")
+            if face["installed"]
+            else ("חסר קובץ", "warn")
+            if face["missing"]
+            else ("זמין להתקנה", "accent")
+        )
+        p.setPen(QColor(c[color]))
+        p.drawText(head, Qt.AlignVCenter | Qt.AlignLeft | Qt.AlignAbsolute, status)
+        if not preview_sample(self.owner, p, box.adjusted(16, 30, -16, -5), face, 22):
+            p.setPen(QColor(c["warn"]))
+            p.drawText(box.adjusted(16, 30, -16, -5), Qt.AlignCenter, "התצוגה אינה זמינה")
+        p.restore()
+
+
+class WeightsDialog(QDialog):
+    def __init__(self, owner, row):
+        super().__init__(owner)
+        self.owner = owner
+        group = row.get("whole", row)
+        self.group = group
+        self.setWindowTitle(f"משקלים וסגנונות — {group['family']} ({group['installed']}/{group['count']})")
+        self.resize(min(760, owner.width() - 60), min(680, owner.height() - 45, 270 + 82 * group["count"]))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(10)
+        title = plain_label(group["family"], "title")
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(title)
+        note = f"{group['installed']} מתוך {group['count']} סגנונות מותקנים"
+        if group is not row and group["count"] != row["count"]:
+            note += "  ·  כולל משקלים מתיקיות אחרות בספרייה"
+        layout.addWidget(plain_label(note, "heading"))
+        self.model = FontListModel()
+        self.model.replace(sorted_faces(group))
+        self.list = QListView()
+        self.list.setAccessibleName("משקלים וסגנונות")
+        self.list.setObjectName("weights")
+        self.list.setModel(self.model)
+        self.list.setItemDelegate(WeightDelegate(owner))
+        self.list.setUniformItemSizes(True)
+        self.list.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        layout.addWidget(self.list, 1)
+        self.location = plain_label("", "muted")
+        self.location.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.location.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.location.setLayoutDirection(Qt.LeftToRight)
+        layout.addWidget(self.location)
+        bar = QHBoxLayout()
+        self.try_btn = button("התנסות במשקל", self.try_weight)
+        bar.addWidget(self.try_btn)
+        bar.addStretch()
+        self.dismiss = button("סגירה", self.reject, "quiet")
+        bar.addWidget(self.dismiss)
+        self.install = button(f"התקנה למשתמש הנוכחי ({group['installable']})", self.accept, "primary")
+        bar.addWidget(self.install)
+        self.install.setVisible(bool(group["installable"]) and not owner.preview_dir and os.name == "nt")
+        self.install.setEnabled(not owner.busy)
+        if owner.preview_dir:
+            layout.addWidget(plain_label("כדי להתקין את המשקלים יש לייבא את הגופנים לספרייה.", "muted"))
+        elif group["installable"]:
+            note = "רק משקלים זמינים שטרם הותקנו יתווספו ל־Windows."
+            if owner.busy:
+                note = "אפשר להתקין משקלים בסיום הסריקה."
+            layout.addWidget(plain_label(note, "muted"))
+        layout.addLayout(bar)
+        self.list.selectionModel().currentChanged.connect(self.update_face)
+        self.list.setCurrentIndex(self.model.index(0))
+        self.list.doubleClicked.connect(self.try_weight)
+        self.dismiss.setFocus()
+
+    def update_face(self, index):
+        face = index.data(FontListModel.FamilyRole)
+        if face:
+            self.location.setText(
+                QFontMetrics(self.location.font()).elidedText(face["path"], Qt.ElideMiddle, self.width() - 55)
+            )
+            self.location.setToolTip(face["path"])
+            self.try_btn.setEnabled(not face["missing"])
+
+    def try_weight(self):
+        face = self.list.currentIndex().data(FontListModel.FamilyRole)
+        if face and not face["missing"]:
+            dialog = TryDialog(
+                self.owner, dict(self.group, digest=face["sha256"], languages=face["languages"])
+            )
+            dialog.exec()
+            dialog.deleteLater()
 
 
 class CompareDialog(QDialog):
@@ -613,7 +870,9 @@ class CompareDialog(QDialog):
 
 
 LIGHT = dict(
-    bg="#f3f5fb",
+    bg="#f6f8fc",
+    edge="#a8b4ca",
+    action="#eef1ff",
     card="#ffffff",
     ink="#1c2540",
     sub="#55637c",
@@ -630,6 +889,8 @@ LIGHT = dict(
 )
 DARK = dict(
     bg="#121625",
+    edge="#7583a0",
+    action="#333f68",
     card="#1d2336",
     ink="#f2f5ff",
     sub="#b5bfd7",
@@ -694,30 +955,109 @@ class FontStudio(QMainWindow):
         central = QWidget()
         central.setObjectName("root")
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(24, 18, 24, 9)
-        layout.setSpacing(11)
-        header = QHBoxLayout()
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(222)
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(14, 14, 14, 9)
+        side.setSpacing(3)
+        brand = QHBoxLayout()
         logo = QLabel()
-        logo.setPixmap(self.windowIcon().pixmap(48, 48))
-        header.addWidget(logo)
-        heading = QVBoxLayout()
-        heading.setSpacing(1)
-        heading.addWidget(plain_label("ספריית הגופנים", "title"))
-        self.summary = plain_label("Font Studio", "muted")
-        heading.addWidget(self.summary)
-        header.addLayout(heading)
-        header.addStretch()
+        logo.setPixmap(self.windowIcon().pixmap(38, 38))
+        brand.addWidget(logo)
+        name = QVBoxLayout()
+        name.setSpacing(1)
+        name.addWidget(plain_label("Font Studio", "brand"), 0, Qt.AlignRight | Qt.AlignAbsolute)
+        self.summary = plain_label("ספריית הגופנים", "small")
+        name.addWidget(self.summary)
+        brand.addLayout(name, 1)
+        side.addLayout(brand)
+        side.addSpacing(14)
         self.scan_btn = button(
             "פתיחת תיקייה", self.choose_folder, "primary", "תצוגה או ייבוא כולל תיקיות משנה · Ctrl+Shift+O"
         )
         self.files_btn = button("הוספת קבצים", self.choose_files, tip="בחירת קובץ אחד או יותר · Ctrl+O")
-        self.rescan_btn = button("סריקה מחדש", self.rescan, tip="רענון הספרייה וגופני Windows · F5")
-        self.theme = button("", self.change_theme, "quiet")
-        for control in (self.scan_btn, self.files_btn, self.rescan_btn, self.theme):
-            header.addWidget(control)
+        self.rescan_btn = button("סריקה מחדש", self.rescan, "nav", "רענון הספרייה וגופני Windows · F5")
+        self.theme = button("", self.change_theme, "nav")
+        self.library_btn = button(
+            "תיקיית הספרייה",
+            lambda: self.open_directory(LIBRARY_DIR),
+            "nav",
+            "פתיחת מיקום קובצי הספרייה בסייר Windows",
+        )
+        self.collapse = button("", self.toggle_side, "quiet", "הצגה או הסתרה של סרגל הצד · F7")
+        self.collapse.setAccessibleName("סרגל הצד")
+        self.collapse.setFixedWidth(38)
+        self.icons = {
+            self.scan_btn: "folder",
+            self.files_btn: "plus",
+            self.rescan_btn: "refresh",
+            self.theme: "theme",
+            self.library_btn: "folder",
+            self.collapse: "menu",
+        }
+        for btn in (self.scan_btn, self.files_btn):
+            btn.setMinimumHeight(22)
+            side.addWidget(btn)
+        self.status = ComboBox(self.sidebar)
+        self.status.hide()
+        self.categories = []
+        self.counts = {}
+        for i, (code, label, icon) in enumerate(
+            [
+                ("all", "כל הגופנים", "all"),
+                ("installed", "מותקנים", "check"),
+                ("partial", "מותקנים חלקית", "partial"),
+                ("available", "זמינים להתקנה", "down"),
+                ("missing", "קבצים חסרים", "alert"),
+            ]
+        ):
+            if i in (0, 1):
+                side.addSpacing(8)
+                side.addWidget(plain_label("הספרייה שלי" if i == 0 else "מצב התקנה", "category"))
+            self.status.addItem(label, code)
+            item = button(label, lambda checked=False, index=i: self.category(index), "nav")
+            item.setCheckable(True)
+            self.icons[item] = icon
+            self.categories.append(item)
+            side.addWidget(item)
+            self.add_counter(item)
+            if i == 0:
+                self.favorites = button("מועדפים", self.refresh, "nav", "הצגת משפחות מועדפות בלבד")
+                self.favorites.setCheckable(True)
+                self.icons[self.favorites] = "star"
+                self.add_counter(self.favorites)
+                side.addWidget(self.favorites)
+        self.status.currentIndexChanged.connect(self.refresh)
+        side.addStretch()
+        for btn in (self.library_btn, self.rescan_btn, self.theme):
+            side.addWidget(btn)
+        root.addWidget(self.sidebar)
+        content = QWidget()
+        root.addWidget(content, 1)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(19, 16, 19, 4)
+        layout.setSpacing(10)
+        header = QHBoxLayout()
+        header.addWidget(self.collapse)
+        self.heading = plain_label("כל הגופנים", "title")
+        header.addWidget(self.heading)
+        self.results = plain_label("טוען גופנים…", "muted")
+        header.addWidget(self.results)
+        header.addStretch()
+        self.selection_hint = plain_label("", "muted")
+        header.addWidget(self.selection_hint)
+        self.clear_btn = button("ביטול בחירה", self.clear_selection, "quiet")
+        header.addWidget(self.clear_btn)
+        self.compare_btn = button(
+            "השוואה", self.compare_selected, "primary", "השוואת עד שמונה משפחות · Ctrl+Enter"
+        )
+        header.addWidget(self.compare_btn)
         layout.addLayout(header)
-
+        self.sidebar.setVisible(self.settings["sidebar"])
         self.scope_bar = QWidget()
         scope_layout = QHBoxLayout(self.scope_bar)
         scope_layout.setContentsMargins(0, 0, 0, 0)
@@ -735,7 +1075,7 @@ class FontStudio(QMainWindow):
         panel = QFrame()
         panel.setObjectName("panel")
         tools = QVBoxLayout(panel)
-        tools.setContentsMargins(14, 13, 14, 13)
+        tools.setContentsMargins(12, 11, 12, 11)
         tools.setSpacing(10)
         filters = QHBoxLayout()
         self.search = QLineEdit()
@@ -743,6 +1083,7 @@ class FontStudio(QMainWindow):
         self.search.setAccessibleName("חיפוש גופנים")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda: self.search_timer.start())
+        self.search_icon = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
         filters.addWidget(self.search, 1)
         self.language = ComboBox()
         self.language.setAccessibleName("שפה")
@@ -751,21 +1092,12 @@ class FontStudio(QMainWindow):
         self.language.setCurrentIndex(max(0, self.language.findData(self.settings["language"])))
         self.language.currentIndexChanged.connect(self.change_language)
         filters.addWidget(self.language)
-        self.status = ComboBox()
-        self.status.setAccessibleName("מצב התקנה")
-        for code, label in [
-            ("all", "כל המצבים"),
-            ("installed", "מותקנים במלואם"),
-            ("partial", "מותקנים חלקית"),
-            ("available", "זמינים להתקנה"),
-            ("missing", "קבצים חסרים"),
-        ]:
-            self.status.addItem(label, code)
-        self.status.currentIndexChanged.connect(self.refresh)
-        filters.addWidget(self.status)
-        self.favorites = button("★  מועדפים", self.refresh, tip="הצגת משפחות מועדפות בלבד")
-        self.favorites.setCheckable(True)
-        filters.addWidget(self.favorites)
+        self.sort = ComboBox()
+        for key, text in (("name", "לפי שם"), ("latest", "נוספו לאחרונה"), ("count", "מספר סגנונות")):
+            self.sort.addItem(text, key)
+        self.sort.setAccessibleName("סדר תצוגה")
+        self.sort.currentIndexChanged.connect(self.refresh)
+        filters.addWidget(self.sort)
         self.reset = button("ניקוי מסננים", self.reset_filters, "quiet")
         filters.addWidget(self.reset)
         tools.addLayout(filters)
@@ -783,14 +1115,16 @@ class FontStudio(QMainWindow):
         self.sample_mode.currentTextChanged.connect(self.change_preview)
         self.sample_mode.setEnabled(not self.preview_text.text().strip())
         preview.addWidget(self.sample_mode)
-        self.color_btn = button("צבע", self.choose_preview_color)
+        self.color_btn = button("", self.choose_preview_color, tip="צבע לדוגמה")
+        self.color_btn.setAccessibleName("בחירת צבע")
+        self.color_btn.setFixedWidth(40)
         preview.addWidget(self.color_btn)
         preview.addWidget(QLabel("  גודל"))
         self.preview_slider = QSlider(Qt.Horizontal)
         self.preview_slider.setAccessibleName("גודל תצוגה")
         self.preview_slider.setRange(14, 64)
         self.preview_slider.setValue(self.settings["preview_size"])
-        self.preview_slider.setFixedWidth(120)
+        self.preview_slider.setFixedWidth(100)
         self.preview_slider.valueChanged.connect(self.change_preview)
         preview.addWidget(self.preview_slider)
         self.size_label = plain_label(str(self.preview_slider.value()), "heading")
@@ -799,26 +1133,6 @@ class FontStudio(QMainWindow):
         preview.addWidget(button("איפוס", self.reset_preview, "quiet", "איפוס הטקסט, הצבע והגודל"))
         tools.addLayout(preview)
         layout.addWidget(panel)
-
-        above = QHBoxLayout()
-        self.results = plain_label("טוען גופנים…", "heading")
-        above.addWidget(self.results)
-        self.sort = ComboBox()
-        for key, text in (("name", "לפי שם"), ("latest", "נוספו לאחרונה"), ("count", "מספר סגנונות")):
-            self.sort.addItem(text, key)
-        self.sort.setAccessibleName("סדר תצוגה")
-        self.sort.currentIndexChanged.connect(self.refresh)
-        above.addWidget(self.sort)
-        above.addStretch()
-        self.selection_hint = plain_label("", "muted")
-        above.addWidget(self.selection_hint)
-        self.clear_btn = button("ביטול בחירה", self.clear_selection, "quiet")
-        above.addWidget(self.clear_btn)
-        self.compare_btn = button(
-            "השוואה", self.compare_selected, "primary", "השוואת עד שמונה משפחות · Ctrl+Enter"
-        )
-        above.addWidget(self.compare_btn)
-        layout.addLayout(above)
 
         self.stack = QStackedWidget()
         self.list = FamilyList(self)
@@ -841,18 +1155,12 @@ class FontStudio(QMainWindow):
         self.progress.setTextVisible(False)
         self.progress.setFixedHeight(7)
         self.cancel_btn = button("ביטול סריקה", self.cancel_scan, "quiet")
-        self.library_btn = button(
-            "תיקיית הספרייה",
-            lambda: self.open_directory(LIBRARY_DIR),
-            "quiet",
-            "פתיחת מיקום קובצי הספרייה בסייר Windows",
-        )
         self.details_btn = button("פרטי סריקה", self.show_errors, "quiet")
         self.details_btn.hide()
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_btn)
         self.statusBar().addPermanentWidget(self.details_btn)
-        self.statusBar().addPermanentWidget(self.library_btn)
+
         self.statusBar().setSizeGripEnabled(False)
         self.shortcuts = []
         for sequence, fn in (
@@ -860,6 +1168,8 @@ class FontStudio(QMainWindow):
             ("Ctrl+O", self.choose_files),
             ("Ctrl+Shift+O", self.choose_folder),
             ("F5", self.rescan),
+            ("F7", self.toggle_side),
+            ("F8", self.open_weights),
             ("Ctrl+Return", self.compare_selected),
         ):
             shortcut = QShortcut(QKeySequence(sequence), self)
@@ -875,6 +1185,58 @@ class FontStudio(QMainWindow):
             shortcut.setContext(Qt.WidgetShortcut)
             shortcut.activated.connect(fn)
             self.shortcuts.append(shortcut)
+
+    def add_counter(self, control):
+        layout = QHBoxLayout(control)
+        layout.setContentsMargins(9, 0, 9, 0)
+        layout.addStretch()
+        label = plain_label("", "count")
+        label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        layout.addWidget(label)
+        self.counts[control] = label
+
+    def category(self, index):
+        if index == 0:
+            self.favorites.setChecked(False)
+        with QSignalBlocker(self.status):
+            self.status.setCurrentIndex(index)
+        self.refresh()
+
+    def update_navigation(self, visible):
+        index = self.status.currentIndex()
+        saved = self.favorites.isChecked()
+        totals = (
+            len(visible),
+            sum(r["installed"] == r["count"] for r in visible),
+            sum(0 < r["installed"] < r["count"] for r in visible),
+            sum(bool(r["installable"]) for r in visible),
+            sum(bool(r["missing"]) for r in visible),
+        )
+        for i, (btn, total) in enumerate(zip(self.categories, totals)):
+            btn.setChecked(i == index and (i > 0 or not saved))
+            self.counts[btn].setText(f"{total:,}")
+        self.counts[self.favorites].setText(f"{sum(r['favorite'] for r in visible):,}")
+        self.heading.setText("מועדפים" if saved and index == 0 else self.status.currentText())
+        self.update_icons()
+
+    def toggle_side(self):
+        self.sidebar.setVisible(self.sidebar.isHidden())
+        self.settings["sidebar"] = not self.sidebar.isHidden()
+        self.save_timer.start()
+
+    def update_icons(self):
+        for item, icon in self.icons.items():
+            color = "white" if item == self.scan_btn else self.colors["accent" if item.isChecked() else "sub"]
+            item.setIcon(symbol(icon, color))
+            item.setIconSize(QSize(18, 18))
+
+    def open_weights(self):
+        index = self.list.currentIndex()
+        if not index.isValid() and self.model.rowCount():
+            index = self.model.index(0)
+            self.list.selectionModel().setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+        if index.isValid():
+            self.install_family(index.data(FontListModel.FamilyRole))
 
     def apply_theme(self):
         dark = self.settings["theme"] == "כהה"
@@ -922,7 +1284,7 @@ class FontStudio(QMainWindow):
         QPushButton:disabled, QPushButton#primary:disabled, QComboBox:disabled, QPushButton#quiet:disabled {
             color:%(sub)s; background:%(line)s; border-color:transparent;}
         QPushButton#quiet:disabled {background:transparent;}
-        QListView#fontList {border:none; outline:none; background:transparent;}
+
         QSlider::groove:horizontal, QProgressBar {height:5px; border:none; background:%(line)s; border-radius:2px;}
         QSlider::sub-page:horizontal, QProgressBar::chunk {background:%(accent)s; border-radius:2px;}
         QSlider::handle:horizontal {background:%(accent)s; margin:-5px 0; width:15px; border-radius:7px;}
@@ -931,9 +1293,25 @@ class FontStudio(QMainWindow):
         QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
         QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
         QStatusBar::item {border:none;}
+        QFrame#sidebar {background:%(card)s; border-left:1px solid %(line)s;}
+        QLabel#brand {font-size:19px;font-weight:700;}
+        QLabel#category, QLabel#small, QLabel#count {font-size:12px;color:%(sub)s;}
+        QLabel#category {font-weight:600;padding:3px 10px;}
+        QPushButton#nav {text-align:left; background:transparent;border-color:transparent;
+             padding:5px 10px;font-size:14px;color:%(ink)s;}
+        QPushButton#nav:checked, QPushButton#nav:hover {background:%(tint)s;color:%(accent)s;}
+        QPushButton#nav:checked {font-weight:600;}
+        QPushButton#nav:disabled {color:%(edge)s;}
+        QPushButton#nav:focus {border-color:%(accent)s;}
+        QListView#fontList,QListView#weights {background:%(card)s; border:1px solid %(line)s; border-radius:10px; outline:none;}
+        QStatusBar {padding:2px 12px;}
+        QScrollBar::handle:vertical {background:%(edge)s; border-radius:3px;}
+        QPushButton#primary:focus {border-color:%(ink)s;}
         """
             % c
         )
+        self.update_icons()
+        self.search_icon.setIcon(symbol("search", c["sub"]))
         self.update_color()
         self.list.viewport().update()
 
@@ -949,8 +1327,14 @@ class FontStudio(QMainWindow):
         return self.settings[self.color_key()]
 
     def update_color(self):
-        swatch = QPixmap(15, 15)
-        swatch.fill(QColor(self.preview_color()))
+        swatch = QPixmap(36, 36)
+        swatch.fill(Qt.transparent)
+        with QPainter(swatch) as p:
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(self.colors["edge"]), 2))
+            p.setBrush(QColor(self.preview_color()))
+            p.drawEllipse(swatch.rect().adjusted(2, 2, -2, -2))
+        swatch.setDevicePixelRatio(2)
         self.color_btn.setIcon(QIcon(swatch))
 
     def choose_preview_color(self):
@@ -1044,6 +1428,11 @@ class FontStudio(QMainWindow):
             self.status.currentData(),
             self.sort.currentData(),
         )
+        self.update_navigation(visible)
+        if self.scope and not self.preview_dir:
+            by_name = {r["family"].casefold(): r for r in self.catalog}
+            for row in rows:
+                row["whole"] = by_name[row["family"].casefold()]
         selection = self.list.selectionModel()
         scroll = self.list.verticalScrollBar().value()
         current = self.list.currentIndex().data()
@@ -1059,7 +1448,7 @@ class FontStudio(QMainWindow):
             self.list.doItemsLayout()
         self.list.verticalScrollBar().setValue(scroll if keep_scroll else 0)
         self.stack.setCurrentIndex(0 if rows else 1)
-        self.results.setText(f"{len(rows):,} משפחות")
+        self.results.setText("משפחה אחת" if len(rows) == 1 else f"{len(rows):,} משפחות")
         self.summary.setText(f"{len(visible):,} משפחות  ·  {sum(f['count'] for f in visible):,} סגנונות")
         self.reset.setEnabled(
             bool(
@@ -1103,6 +1492,7 @@ class FontStudio(QMainWindow):
             else f"נבחרו {count} מתוך 8"
         )
         self.clear_btn.setVisible(bool(count))
+        self.compare_btn.setVisible(bool(count))
         self.compare_btn.setEnabled(2 <= count <= 8)
         self.compare_btn.setToolTip(
             "\n".join(list(self.chosen)[:8]) if count else "השוואת עד 8 משפחות · Ctrl+Enter"
@@ -1162,7 +1552,9 @@ class FontStudio(QMainWindow):
         test = menu.addAction("התנסות בגופן")
         favorite = menu.addAction("הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים")
         install = menu.addAction("התקנת המשקלים הזמינים…")
-        install.setEnabled(bool(row["installable"]) and not self.busy and not self.preview_dir)
+        install.setEnabled(
+            bool(row.get("whole", row)["installable"]) and not self.busy and not self.preview_dir
+        )
         favorite.setEnabled(not self.preview_dir)
         menu.addSeparator()
         copy = menu.addAction("העתקת שם המשפחה")
@@ -1186,12 +1578,7 @@ class FontStudio(QMainWindow):
         elif origin is not None and chosen == origin:
             self.open_directory(Path(source).parent)
         elif chosen == details:
-            info = QMessageBox(self)
-            info.setWindowTitle("פרטי המשפחה")
-            info.setTextFormat(Qt.PlainText)
-            info.setText(row["family"] + "  ·  " + status_text(row))
-            info.setInformativeText("\n".join(f"{f['weight']} — {f['path']}" for f in row["faces"]))
-            info.exec()
+            self.install_family(row)
         menu.deleteLater()
 
     def open_directory(self, directory):
@@ -1258,6 +1645,8 @@ class FontStudio(QMainWindow):
         def open_catalog(progress):
             db = Database()
             try:
+                if os.name == "nt":
+                    db.refresh_installations(stop)
                 return db, db.catalog(stop)
             except Exception:
                 db.close()
@@ -1626,28 +2015,14 @@ class FontStudio(QMainWindow):
         msg.exec()
 
     def install_family(self, row):
-        if self.preview_dir:
-            self.statusBar().showMessage("להתקנת גופנים בחרו תחילה בייבוא לספרייה.")
+        dialog = WeightsDialog(self, row)
+        group = dialog.group
+        accepted = dialog.exec() == QDialog.Accepted
+        dialog.deleteLater()
+        if not accepted or self.preview_dir or self.busy or self.closing or os.name != "nt":
             return
-        if self.busy:
-            self.statusBar().showMessage("ניתן להתקין גופנים בסיום הסריקה")
-            return
-        if os.name != "nt":
-            QMessageBox.information(self, "התקנת גופנים", "ההתקנה זמינה ב־Windows בלבד.")
-            return
-        faces = [f for f in row["faces"] if not f["installed"] and not f["missing"]]
+        faces = [f for f in sorted_faces(group) if not f["installed"] and not f["missing"]]
         if not faces:
-            return
-        confirm = QMessageBox(self)
-        confirm.setWindowTitle("אישור התקנה")
-        confirm.setTextFormat(Qt.PlainText)
-        confirm.setText(f"להתקין עבור המשתמש הנוכחי את המשקלים הזמינים של {row['family']}?")
-        confirm.setInformativeText("\n".join("• " + f["weight"] for f in faces))
-        accept = confirm.addButton("התקנה", QMessageBox.AcceptRole)
-        cancel = confirm.addButton("ביטול", QMessageBox.RejectRole)
-        confirm.setDefaultButton(cancel)
-        confirm.exec()
-        if confirm.clickedButton() != accept or self.busy:
             return
         self.activity = "install"
         self.set_busy(True, False)
@@ -1658,34 +2033,41 @@ class FontStudio(QMainWindow):
         def work(progress):
             db.backup()
             errors = []
+            count = 0
             for face in faces:
                 if stop.is_set():
                     break
                 try:
                     install_windows_font(face)
                     db.mark_installed(face["sha256"])
+                    count += 1
                 except (OSError, ValueError) as exc:
                     errors.append(f"{face['weight']} · {exc}")
-            count = len(faces) - len(errors)
             if count and not stop.is_set():
                 notify_font_change()
-            return count, errors, db.catalog(stop)
+            return count, errors, db.catalog(stop), group["family"]
 
         self.start_worker(work, self.install_done)
 
     def install_done(self, result):
-        count, errors, catalog = result
+        count, errors, catalog, name = result
         self.set_busy(False)
         if self.closing:
             self.close()
             return
         self.load_catalog(catalog)
-        text = f"נרשמו {count} גופנים למשתמש הנוכחי. ייתכן שיהיה צורך להפעיל יישומים מחדש."
+        family = next(r for r in catalog if r["family"] == name)
+        text = f"{name}  ·  נוספו {count}  ·  מותקנים {family['installed']} מתוך {family['count']} משקלים"
         self.statusBar().showMessage(text)
         if errors:
-            QMessageBox.warning(self, "שגיאה בהתקנה", text + "\n" + "\n".join(errors))
-        else:
-            QMessageBox.information(self, "ההתקנה הושלמה", text)
+            message = QMessageBox(self)
+            message.setWindowTitle("לא כל המשקלים הותקנו")
+            message.setIcon(QMessageBox.Warning)
+            message.setTextFormat(Qt.PlainText)
+            message.setText(text)
+            message.setInformativeText("\n".join(errors[:5]))
+            message.setDetailedText("\n".join(errors))
+            message.exec()
 
     def closeEvent(self, event):
         self.maintenance.stop()

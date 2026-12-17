@@ -104,7 +104,7 @@ def windows_installed_font_locations(cancel=None):
     windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
     roots.append(windir / "Fonts")
     local_fonts = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Microsoft" / "Windows" / "Fonts"
-    roots.append(local_fonts)
+    # A loose file in the per-user folder is not an installation. Require a registry entry.
     try:
         import winreg
 
@@ -294,6 +294,68 @@ class Database:
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fonts_fav ON fonts(favorite)")
             self.conn.execute("""CREATE TABLE IF NOT EXISTS collection_cache (
                 source_digest TEXT PRIMARY KEY, manifest TEXT NOT NULL)""")
+
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS system_fingerprints (
+                path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, created INTEGER, digest TEXT)""")
+
+    def refresh_installations(self, stop):
+        """Recheck registered files on startup without parsing or importing the system library."""
+        with self.lock:
+            known = dict(self.conn.execute("SELECT sha256, installed FROM fonts"))
+            if not known:
+                return
+            sizes = {r[0] for r in self.conn.execute("SELECT DISTINCT size FROM fonts")}
+            cache = {row[0]: tuple(row[1:]) for row in self.conn.execute("SELECT * FROM system_fingerprints")}
+            manifests = dict(self.conn.execute("SELECT source_digest, manifest FROM collection_cache"))
+        folders, registered, complete = windows_installed_font_locations(stop)
+        files = set(registered)
+        found, changes = set(), []
+        try:
+
+            def failed(exc):
+                nonlocal complete
+                complete = False
+
+            for directory in folders:
+                for root, dirs, names in os.walk(directory, onerror=failed):
+                    checkpoint(stop)
+                    dirs[:] = [d for d in dirs if not (Path(root) / d).is_junction()]
+                    files.update(
+                        Path(root) / name for name in names if Path(name).suffix.lower() in EXTENSIONS
+                    )
+            for path in files:
+                checkpoint(stop)
+                try:
+                    info = path.stat()
+                    collection = path.suffix.lower() in {".ttc", ".otc"}
+                    if info.st_size not in sizes and not (collection and manifests):
+                        continue
+                    stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    old = cache.get(str(path))
+                    if old and old[:3] == stamp:
+                        digest = old[3]
+                    else:
+                        digest = file_hash(path, stop)
+                        changes.append((str(path), *stamp, digest))
+                    if collection:
+                        found.update(d for _, d in json.loads(manifests.get(digest, "[]")))
+                    else:
+                        found.add(digest)
+                except (OSError, TypeError, ValueError):
+                    complete = False
+            checkpoint(stop)
+        except ScanCancelled:
+            return
+        with self.lock, self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO system_fingerprints VALUES(?,?,?,?,?)", changes)
+            self.conn.executemany(
+                "UPDATE fonts SET installed=? WHERE sha256=?",
+                [
+                    (int(d in found), d)
+                    for d, state in known.items()
+                    if (complete or d in found) and state != (d in found)
+                ],
+            )
 
     def backup(self, cancel=None):
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
@@ -749,31 +811,42 @@ def install_windows_font(face):
     target = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Windows" / "Fonts"
     target.mkdir(parents=True, exist_ok=True)
     base = f"{face['family']} ({face['subfamily']})"
+
+    def activate(path):
+        if not windll.gdi32.AddFontResourceW(str(path)):
+            raise OSError("Windows לא הצליח להפעיל את המשקל")
+
     with winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER, FONT_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE
     ) as key:
-        label = base
-        try:
-            existing, _ = winreg.QueryValueEx(key, label)
-            if Path(existing).is_file() and file_hash(Path(existing)) == digest:
-                return
-            label = f"{base} - {digest[:12]}"
-            existing, _ = winreg.QueryValueEx(key, label)
-            if Path(existing).is_file() and file_hash(Path(existing)) == digest:
-                return
+        for label in (base, f"{base} - {digest[:12]}"):
+            try:
+                existing, _ = winreg.QueryValueEx(key, label)
+            except FileNotFoundError:
+                break
+            if isinstance(existing, str):
+                previous = Path(os.path.expandvars(existing))
+                if previous.is_file() and file_hash(previous) == digest:
+                    activate(previous)
+                    return
+        else:
             raise ValueError("ערך הרישום כבר בשימוש")
-        except FileNotFoundError:
-            pass
         created = []
         dest = copy_verified(src, target, base, digest, created=created)
+        registered = False
         try:
             winreg.SetValueEx(key, label, 0, winreg.REG_SZ, str(dest))
+            registered = True
+            activate(dest)
         except OSError:
-            if created:
+            # Roll back only this attempt. Never unregister a pre-existing value or delete a reused font.
+            if registered:
+                current, _ = winreg.QueryValueEx(key, label)
+                if current == str(dest):
+                    winreg.DeleteValue(key, label)
+            if created and dest.is_file() and file_hash(dest) == digest:
                 dest.unlink(missing_ok=True)
             raise
-    # The registry entry persists across sessions. Try to make it available immediately too.
-    windll.gdi32.AddFontResourceW(str(dest))
 
 
 def notify_font_change():
