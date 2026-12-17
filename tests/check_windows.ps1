@@ -21,6 +21,37 @@ Copy-Item -LiteralPath $first -Destination (Join-Path $fonts 'גופן רגיל.
 Copy-Item -LiteralPath $second -Destination (Join-Path $sub 'מודגש.TTF')
 $script:launcher = $null
 
+# Check the packaged window independently of Qt, including its non-client borders.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class StudioWindowBounds {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out Rect frame);
+    public static string Verify(IntPtr window) {
+        MonitorInfo info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+        Rect frame;
+        if (!GetMonitorInfoW(MonitorFromWindow(window, 2), ref info) || !GetWindowRect(window, out frame))
+            throw new Exception("Could not inspect the application work area");
+        Rect work = info.Work;
+        string bounds = String.Format("frame=({0},{1})-({2},{3}) work=({4},{5})-({6},{7})",
+            frame.Left, frame.Top, frame.Right, frame.Bottom, work.Left, work.Top, work.Right, work.Bottom);
+        if (frame.Left < work.Left || frame.Top < work.Top || frame.Right > work.Right ||
+            frame.Bottom > work.Bottom || frame.Left >= frame.Right || frame.Top >= frame.Bottom)
+            throw new Exception("Window exceeds work area: " + bounds);
+        return bounds;
+    }
+}
+'@
+
 function Start-StudioCheck([string]$folder) {
     $options = @{FilePath=$exe; WorkingDirectory=$work; PassThru=$true}
     if ($folder) { $options.ArgumentList = '"' + $folder + '"' }
@@ -32,7 +63,13 @@ function Start-StudioCheck([string]$folder) {
         $ui = Get-Process -Name FontStudio -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -eq $exe -and $_.MainWindowTitle.StartsWith('Font Studio') } |
             Select-Object -First 1
-        if ($ui -and $ui.Responding) { return $ui }
+        if ($ui -and $ui.Responding) {
+            if (-not $Baseline) {
+                $bounds = [StudioWindowBounds]::Verify($ui.MainWindowHandle)
+                Write-Host "WINDOW scale=$env:QT_SCALE_FACTOR $bounds"
+            }
+            return $ui
+        }
     } while ([datetime]::UtcNow -lt $limit)
     throw 'No responsive main window'
 }
@@ -94,7 +131,13 @@ public static class StudioKeyboard {
     $window = Start-StudioCheck
     Start-Sleep -Milliseconds 2300
     Close-StudioCheck $window 'during-startup-scan'
-    $window = Start-StudioCheck
+    $savedScale = $env:QT_SCALE_FACTOR
+    try {
+        if (-not $Baseline) { $env:QT_SCALE_FACTOR = "1.5" }
+        $window = Start-StudioCheck
+    } finally {
+        $env:QT_SCALE_FACTOR = $savedScale
+    }
     Start-Sleep -Milliseconds 400
     Close-StudioCheck $window 'idle'
     python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; print('REOPEN integrity OK, rows=',db.execute('select count(*) from fonts').fetchone()[0]); db.close()" $database

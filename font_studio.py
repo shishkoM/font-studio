@@ -239,7 +239,7 @@ def version_status(style):
             text += "   ·   זמינה " + version_name(style["update"])
         return text
     if style["missing"]:
-        return "קובץ חסר"
+        return "הקובץ לא נמצא"
     return "לא מותקן   ·   גרסה " + version_name(style["latest_file"])
 
 
@@ -291,7 +291,7 @@ def populate_versions(combo, style, digest):
             status = (
                 "מותקנת"
                 if file["installed"]
-                else "קובץ חסר"
+                else "הקובץ לא נמצא"
                 if file["missing"]
                 else (
                     "החדשה ביותר"
@@ -519,20 +519,23 @@ class FamilyDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         px = self.owner.preview_slider.value() * self.owner.logicalDpiY() / 72
-        return QSize(550, max(102, int(px * 1.55) + 55))
+        return QSize(1, max(102, int(px * 1.55) + 55))
 
     @staticmethod
     def areas(rect):
         y = rect.y() + 10
         left = rect.left() + 16
         right = rect.right() - 16
-        styles = left + 218
+        compact = rect.width() < 565
+        install = 94 if compact else 104
+        styles = left + (193 if compact else 218)
+        meta = styles + (100 if compact else 120)
         return {
-            "install": QRect(left, y, 104, 30),
-            "try": QRect(left + 109, y, 66, 30),
-            "favorite": QRect(left + 178, y, 32, 30),
-            "styles": QRect(styles, y, 112, 30),
-            "meta": QRect(styles + 120, y, right - styles - 156, 30),
+            "install": QRect(left, y, install, 30),
+            "try": QRect(left + install + 2, y, 61 if compact else 66, 30),
+            "favorite": QRect(styles - 34, y, 32, 30),
+            "styles": QRect(styles, y, meta - styles - 4, 30),
+            "meta": QRect(meta, y, right - meta - 36, 30),
             "check": QRect(right - 28, y, 32, 30),
             "preview": QRect(left, y + 32, right - left - 34, rect.height() - 50),
         }
@@ -614,7 +617,7 @@ class FamilyDelegate(QStyledItemDelegate):
         if not preview_sample(self.owner, p, a["preview"], row, self.owner.preview_slider.value()):
             label(
                 a["preview"],
-                "קובץ התצוגה חסר" if not row["path"] else "לא ניתן להציג את הגופן",
+                "קובץ הגופן לא נמצא במיקום השמור" if not row["path"] else "לא ניתן להציג את הגופן",
                 14,
                 c["warn"],
             )
@@ -631,12 +634,15 @@ class FamilyDelegate(QStyledItemDelegate):
             )
         group = row.get("whole", row)
         box = a["install"]
-        if group["updates"] and not group["installable"] and not self.owner.preview_dir:
+        if self.owner.status.currentData() == "missing" and group["missing"]:
+            chip(box, c["action"])
+            label(box, "פרטי הקובץ", 13, c["accent"], True, True)
+        elif group["updates"] and not group["installable"] and not self.owner.preview_dir:
             chip(box, c["action"])
             managed = any(can_upgrade(f) for f in group["faces"])
             label(box, "עדכון" if managed else "גרסה חדשה", 13, c["accent"], True, True)
         elif group["installed"] == group["count"]:
-            glyph(p, "check", box.adjusted(71, 6, -15, -6), c["success"])
+            glyph(p, "check", box.adjusted(box.width() - 33, 6, -15, -6), c["success"])
             label(box.adjusted(0, 0, -16, 0), "מותקן", 13, c["success"], True, True)
         elif group["installable"] and not self.owner.preview_dir:
             active = hot("install")
@@ -646,12 +652,12 @@ class FamilyDelegate(QStyledItemDelegate):
             if group["installed"]:
                 label(box, text, 13, color, True, True)
             else:
-                glyph(p, "down", box.adjusted(70, 6, -16, -6), color)
+                glyph(p, "down", box.adjusted(box.width() - 34, 6, -16, -6), color)
                 label(box.adjusted(0, 0, -16, 0), text, 13, color, True, True)
         else:
             label(
                 box,
-                "חסר קובץ" if group["missing"] else status_text(group),
+                "קובץ לא נמצא" if group["missing"] else status_text(group),
                 12,
                 c["warn"] if group["missing"] else c["sub"],
                 False,
@@ -741,6 +747,8 @@ class FamilyList(QListView):
                     install_tip += (
                         " · נותר משקל אחד להתקנה" if remaining == 1 else f" · נותרו {remaining} משקלים להתקנה"
                     )
+                if self.owner.status.currentData() == "missing":
+                    install_tip = "הצגת הסגנון והנתיב שבו הקובץ לא נמצא"
                 tip = {
                     "favorite": "הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים",
                     "check": "סימון להשוואה או ביטול הסימון",
@@ -903,7 +911,11 @@ class WeightDelegate(QStyledItemDelegate):
             line = box.adjusted(16, 34, -16, -8)
             if not preview_sample(self.owner, p, line, sample, 22):
                 p.setPen(QColor(c["warn"]))
-                p.drawText(line, Qt.AlignCenter, "התצוגה אינה זמינה")
+                p.drawText(
+                    line,
+                    Qt.AlignCenter,
+                    "הקובץ לא נמצא במיקום השמור" if face["missing"] else "התצוגה אינה זמינה",
+                )
         finally:
             p.restore()
 
@@ -988,7 +1000,7 @@ class WeightsDialog(QDialog):
         elif owner.busy:
             self.note.setText("אפשר להתקין בסיום הסריקה.")
         elif group["installable"]:
-            self.note.setText("יותקנו רק סגנונות חסרים, בגרסה שבחרתם לכל סגנון.")
+            self.note.setText("יותקנו רק הסגנונות שעדיין לא הותקנו, בגרסה שבחרתם.")
         self.versions.currentIndexChanged.connect(self.select_version)
         self.list.selectionModel().currentChanged.connect(self.update_face)
         current = next(
@@ -999,11 +1011,16 @@ class WeightsDialog(QDialog):
             ),
             0,
         )
+        if owner.status.currentData() == "missing" and group["missing"]:
+            current = next(i for i, f in enumerate(self.model.items) if f["missing"])
         # The initial preview may come from a folder or a version search. Installing an
         # absent style still defaults to its latest file unless explicitly selected.
-        if self.model.items[current]["installed"] or owner.preview_dir:
+        if not self.model.items[current]["missing"] and (
+            self.model.items[current]["installed"] or owner.preview_dir
+        ):
             self.choices[current] = {"sha256": row["digest"]}
         self.list.setCurrentIndex(self.model.index(current))
+        self.list.scrollTo(self.model.index(current))
         self.list.doubleClicked.connect(self.try_weight)
         self.dismiss.setFocus()
 
@@ -1040,7 +1057,7 @@ class WeightsDialog(QDialog):
             self.upgrade.setText(f"עדכון ל־{version_name(newer)}")
             self.upgrade.setToolTip("עדכון הסגנון הנבחר בלבד. קובצי הגרסאות הקודמות יישמרו.")
         if style["missing"]:
-            note = "קובץ התצוגה חסר. אפשר לייבא אותו מחדש."
+            note = "הקובץ לא נמצא בנתיב שלמטה. אם הקובץ עבר לתיקייה אחרת, בחרו בו דרך ״הוספת קבצים״."
         elif active:
             note = version_status(style).split("   ·   ")[0]
             if not file["installed"]:
@@ -1188,13 +1205,25 @@ DARK = dict(
 )
 
 
+def startup_frame(work_area, margins):
+    """Size the outer window in Qt logical coordinates, including the native title bar."""
+    bounds = work_area.adjusted(12, 12, -12, -12)
+    frame = QRect(0, 0, 1180, 820).marginsAdded(margins)
+    frame.setSize(frame.size().boundedTo(bounds.size()))
+    # Center by offset, avoiding QRect rounding toward zero on left-hand monitors.
+    frame.moveTo(
+        bounds.x() + (bounds.width() - frame.width()) // 2,
+        bounds.y() + (bounds.height() - frame.height()) // 2,
+    )
+    return frame
+
+
 class FontStudio(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", ROOT)) / "assets" / "fontstudio.ico")))
-        self.resize(1180, 820)
-        self.setMinimumSize(850, 570)
+        self.first_show = True
         self.setLayoutDirection(Qt.RightToLeft)
         self.setAcceptDrops(True)
         self.settings = load_settings()
@@ -1232,6 +1261,24 @@ class FontStudio(QMainWindow):
         self.statusBar().showMessage("טוען את הספרייה…")
         self.startup_timer.start(0)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.first_show:
+            return
+        self.first_show = False
+        if self.isMaximized() or self.isFullScreen():
+            return
+        handle = self.windowHandle()
+        margins = handle.frameMargins()
+        frame = startup_frame(handle.screen().availableGeometry(), margins)
+        client = frame.marginsRemoved(margins).size()
+        self.setMinimumSize(QSize(850, 440).boundedTo(client))
+        if client.width() < 760:
+            self.sidebar.hide()
+        self.resize(client)
+        # QWidget.move positions the window frame, whereas resize sets the client area.
+        self.move(frame.topLeft())
+
     def init_ui(self):
         central = QWidget()
         central.setObjectName("root")
@@ -1239,10 +1286,15 @@ class FontStudio(QMainWindow):
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        self.sidebar = QFrame()
-        self.sidebar.setObjectName("sidebar")
+        self.sidebar = QScrollArea()
+        self.sidebar.setFrameShape(QFrame.NoFrame)
+        self.sidebar.setWidgetResizable(True)
+        self.sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.sidebar.setFixedWidth(222)
-        side = QVBoxLayout(self.sidebar)
+        navigation = QFrame()
+        navigation.setObjectName("sidebar")
+        self.sidebar.setWidget(navigation)
+        side = QVBoxLayout(navigation)
         side.setContentsMargins(14, 10, 14, 6)
         side.setSpacing(2)
         brand = QHBoxLayout()
@@ -1284,7 +1336,7 @@ class FontStudio(QMainWindow):
         for btn in (self.scan_btn, self.files_btn):
             btn.setMinimumHeight(22)
             side.addWidget(btn)
-        self.status = ComboBox(self.sidebar)
+        self.status = ComboBox(navigation)
         self.status.hide()
         self.categories = []
         self.counts = {}
@@ -1294,7 +1346,7 @@ class FontStudio(QMainWindow):
                 ("installed", "מותקנים", "check"),
                 ("partial", "מותקנים חלקית", "partial"),
                 ("available", "זמינים להתקנה", "down"),
-                ("missing", "קבצים חסרים", "alert"),
+                ("missing", "קבצים שלא נמצאו", "alert"),
                 ("updates", "גרסה חדשה", "refresh"),
             ]
         ):
@@ -1305,6 +1357,10 @@ class FontStudio(QMainWindow):
             item = button(label, lambda checked=False, index=i: self.category(index), "nav")
             item.setCheckable(True)
             self.icons[item] = icon
+            if code == "missing":
+                item.setToolTip(
+                    "משפחות שבהן לפחות לסגנון אחד אין קובץ זמין במיקום השמור. מצב ההתקנה ב־Windows נבדק בנפרד."
+                )
             self.categories.append(item)
             side.addWidget(item)
             self.add_counter(item)
@@ -1417,6 +1473,13 @@ class FontStudio(QMainWindow):
         tools.addLayout(preview)
         layout.addWidget(panel)
 
+        self.missing_help = plain_label(
+            "קובץ של אחד הסגנונות לא נמצא במיקום השמור. לחצו על ״פרטי הקובץ״ כדי לראות את הנתיב.",
+            "muted",
+        )
+        self.missing_help.setWordWrap(True)
+        self.missing_help.hide()
+        layout.addWidget(self.missing_help)
         self.stack = QStackedWidget()
         self.list = FamilyList(self)
         self.stack.addWidget(self.list)
@@ -1723,6 +1786,8 @@ class FontStudio(QMainWindow):
             self.status.currentData(),
             self.sort.currentData(),
         )
+        missing_filter = self.status.currentData() == "missing"
+        self.missing_help.setVisible(missing_filter and bool(rows))
         self.update_navigation(visible)
         selection = self.list.selectionModel()
         scroll = self.list.verticalScrollBar().value()
@@ -1754,6 +1819,10 @@ class FontStudio(QMainWindow):
                 self.empty_title.setText("לא נמצאו גופנים להצגה")
                 self.empty_note.setText("התיקייה אינה מכילה גופני TTF, OTF, TTC או OTC שניתן לקרוא.")
                 self.empty_button.setText("בחירת תיקייה אחרת")
+            elif visible and missing_filter and not any(f["missing"] for f in visible):
+                self.empty_title.setText("לכל הסגנונות נמצא קובץ זמין")
+                self.empty_note.setText("המסנן מציג רק משפחות שבהן קובץ של סגנון לא נמצא במיקום השמור.")
+                self.empty_button.setText("ניקוי מסננים")
             elif visible:
                 self.empty_title.setText("אין גופנים מתאימים")
                 self.empty_note.setText("אפשר לשנות את החיפוש או לנקות את המסננים.")

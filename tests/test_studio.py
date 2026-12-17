@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTCollection, TTFont
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QMargins, QRect, QSize, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -408,6 +408,67 @@ class WindowTests(LibraryCase):
         index = self.win.model.index(0)
         box = ui.FamilyDelegate.areas(self.win.list.visualRect(index))[key]
         QTest.mouseClick(self.win.list.viewport(), Qt.LeftButton, pos=box.center())
+
+    def test_startup_outer_frame_fits_work_area_with_taskbar_and_scaling(self):
+        margins = QMargins(8, 31, 8, 8)
+        for work in (
+            QRect(0, 0, 1366, 728),  # bottom taskbar
+            QRect(0, 48, 1280, 672),  # top taskbar
+            QRect(-1220, -90, 1220, 790),  # second monitor, left taskbar
+            QRect(1920, 0, 852, 504),  # high scaling
+            QRect(0, 0, 770, 430),
+            QRect(0, 0, 1920, 1040),
+        ):
+            with self.subTest(work=work):
+                frame = ui.startup_frame(work, margins)
+                self.assertTrue(work.adjusted(12, 12, -12, -12).contains(frame))
+                self.assertEqual(frame.center(), work.center())
+                client = frame.marginsRemoved(margins)
+                self.assertEqual(
+                    client.size(), QSize(min(1180, work.width() - 40), min(820, work.height() - 63))
+                )
+
+    def test_first_show_fits_and_does_not_reset_user_size(self):
+        self.open_window()
+        w = self.win
+        self.assertTrue(w.screen().availableGeometry().contains(w.frameGeometry()), w.frameGeometry())
+        w.resize(w.width(), min(w.height(), 457))
+        QApplication.processEvents()
+        size = w.size()
+        self.assertGreater(w.sidebar.verticalScrollBar().maximum(), 0)
+        w.sidebar.ensureWidgetVisible(w.theme)
+        self.assertTrue(
+            w.sidebar.viewport().rect().contains(w.theme.mapTo(w.sidebar.viewport(), w.theme.rect().center()))
+        )
+        w.hide()
+        w.show()
+        QApplication.processEvents()
+        self.assertEqual(w.size(), size)
+
+    def test_missing_filter_explains_the_path_and_points_to_the_unavailable_style(self):
+        self.open_window()
+        w = self.win
+        regular = self.filtered("regular studio")[0]
+        bold = self.filtered("bold")[0]
+        Path(bold["path"]).unlink()
+        self.scan(self.library, reconcile=True)
+        w.load_catalog(self.db.catalog())
+        w.categories[4].click()
+        self.assertTrue(w.missing_help.isVisible())
+        self.assertIn("פרטי הקובץ", w.missing_help.text())
+        self.assertEqual(w.model.rowCount(), 1)
+        self.assertTrue(Path(regular["path"]).is_file())
+        dialog = ui.WeightsDialog(w, w.model.items[0])
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.which.text(), "Bold")
+        self.assertEqual(dialog.location.toolTip(), bold["path"])
+        self.assertIn("הוספת קבצים", dialog.version_note.text())
+        self.assertFalse(dialog.try_btn.isEnabled())
+        self.scan(self.bold)
+        w.load_catalog(self.db.catalog())
+        self.assertEqual(w.model.rowCount(), 0)
+        self.assertFalse(w.missing_help.isVisible())
+        self.assertIn("קובץ זמין", w.empty_title.text())
 
     def test_preview_allows_renaming_a_visible_font_and_limits_cache(self):
         self.open_window()
