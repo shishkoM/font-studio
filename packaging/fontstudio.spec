@@ -25,11 +25,9 @@ a = Analysis(
     pathex=[str(project_root)],
     binaries=[],
     datas=data_files,
-    hiddenimports=(
-        collect_submodules("fontTools.ttLib")
-        + collect_submodules("fontTools.cffLib")
-        + collect_submodules("fontTools.misc")
-    ),
+    # FontTools loads SFNT table modules by tag. Its other imports are
+    # statically discoverable, including the CFF and legacy preview paths.
+    hiddenimports=collect_submodules("fontTools.ttLib.tables"),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

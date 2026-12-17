@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
+from io import BytesIO
 from pathlib import Path
 
 from font_scripts import LANGUAGE_REVISION, font_languages
@@ -127,6 +129,8 @@ def windows_installed_font_locations(cancel=None, *, check_files=True):
 def is_within_directory(path: Path, directory: Path) -> bool:
     """Return whether path resolves inside directory, including nested folders."""
     try:
+        if path.parent == directory and not path.is_symlink():
+            return True
         Path(path).resolve().relative_to(Path(directory).resolve())
         return True
     except (OSError, ValueError):
@@ -194,11 +198,11 @@ def _font_face_metadata(font, path: Path, *, languages=True):
     return family, subfamily, weight, font_languages(font) if languages else [], font_version(font), variant
 
 
-def font_metadata(path: Path, cancel=None, *, languages=True):
+def font_metadata(path: Path, cancel=None, *, languages=True, data=None):
     """Own the stream even when a malformed file causes the fontTools constructor to fail."""
     from fontTools.ttLib import TTCollection, TTFont
 
-    with path.open("rb") as stream:
+    with BytesIO(data) if data is not None else path.open("rb") as stream:
         if path.suffix.lower() in {".ttc", ".otc"}:
             with TTCollection(stream, lazy=True) as collection:
                 if not collection.fonts:
@@ -299,6 +303,9 @@ def extract_collection_faces(
 class Database:
     def __init__(self, *, preview_dir=None):
         self.preview_dir = preview_dir
+        # Temporary previews keep only bounded, in-memory metadata. No font bytes.
+        self.preview_metadata = OrderedDict()
+        self.preview_files = OrderedDict()
         self.lock = threading.RLock()
         self.favorites_backed_up = False
         self.conn = sqlite3.connect(
@@ -321,6 +328,9 @@ class Database:
                 self.conn.execute("ALTER TABLE fonts ADD COLUMN language_revision INTEGER NOT NULL DEFAULT 0")
             elif "languages" not in columns:
                 self.conn.execute("UPDATE fonts SET language_revision=0")
+            for field in ("file_modified", "file_created"):
+                if field not in columns:
+                    self.conn.execute(f"ALTER TABLE fonts ADD COLUMN {field} INTEGER")
             for field in ("version", "variant"):
                 if field not in columns:
                     self.conn.execute(f"ALTER TABLE fonts ADD COLUMN {field} TEXT")
@@ -387,6 +397,11 @@ class Database:
             cache = {
                 row[0]: tuple(row[1:]) for row in cache_db.conn.execute("SELECT * FROM system_fingerprints")
             }
+            for row in cache_db.conn.execute(
+                "SELECT path,size,file_modified,file_created,sha256 FROM fonts WHERE installed=1 AND missing=0 "
+                "AND file_modified IS NOT NULL"
+            ):
+                cache.setdefault(row[0], tuple(row[1:]))
         folders, registered, complete = windows_installed_font_locations(stop, check_files=False)
         # Windows DirEntry already has the size and timestamps. Do not open every registered
         # path twice, especially when there are thousands of fonts in the system directory.
@@ -609,12 +624,26 @@ class Database:
             return []
         return result
 
-    def store(self, records, src, installed, source_digest=None):
+    def unchanged_files(self):
+        """Only current, verified, standalone faces can use the inexpensive stat check."""
+        with self.lock:
+            return {
+                path: (size, modified, created, digest)
+                for path, size, modified, created, digest in self.conn.execute(
+                    "SELECT path,size,file_modified,file_created,sha256 FROM fonts "
+                    "WHERE missing=0 AND file_modified IS NOT NULL AND variant IS NOT NULL AND language_revision=?",
+                    (LANGUAGE_REVISION,),
+                )
+            }
+
+    def store(self, records, src, installed, source_digest=None, *, source_stat=None):
         """Commit all faces of a file together. Prefer the portable copy on duplicates."""
         added = 0
         with self.lock, self.conn:
             for family, subfamily, weight, languages, version, variant, _, dest, digest in records:
                 old = self.lookup(digest)
+                info = source_stat if source_stat is not None and dest == src else dest.stat()
+                stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                 if old:
                     replace = str(dest) != old["path"] and (
                         not installed or old["missing"] or not Path(old["path"]).is_file()
@@ -625,18 +654,24 @@ class Database:
                         or (installed and not old["installed"])
                         or old["language_revision"] < LANGUAGE_REVISION
                         or old["variant"] is None
+                        or (
+                            str(dest) == old["path"]
+                            and stamp != (old["size"], old["file_modified"], old["file_created"])
+                        )
                     ):
                         path = str(dest) if replace else old["path"]
                         source = str(src) if replace else old["source_path"]
+                        if path != str(dest):
+                            stamp = (old["size"], old["file_modified"], old["file_created"])
                         self.conn.execute(
                             """
-                            UPDATE fonts SET path=?,source_path=?,size=?,missing=0,
+                            UPDATE fonts SET path=?,source_path=?,size=?,file_modified=?,file_created=?,missing=0,
                                 installed=MAX(installed,?),languages=?,version=?,variant=?,language_revision=? WHERE id=?
                             """,
                             (
                                 path,
                                 source,
-                                dest.stat().st_size,
+                                *stamp,
                                 int(installed),
                                 json.dumps(languages),
                                 version,
@@ -648,8 +683,8 @@ class Database:
                     continue
                 self.conn.execute(
                     """
-                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,sha256,added_at,languages,installed,version,variant,language_revision,favorite)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
+                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,file_modified,file_created,sha256,added_at,languages,installed,version,variant,language_revision,favorite)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
                 """,
                     (
                         family,
@@ -657,7 +692,7 @@ class Database:
                         weight,
                         str(dest),
                         str(src),
-                        dest.stat().st_size,
+                        *stamp,
                         digest,
                         time.time(),
                         json.dumps(languages),
@@ -695,14 +730,16 @@ class Database:
                 return
             path = Path(row["path"])
             digest = row["sha256"]
-            if not path.is_file() and "ExtractedFonts" in path.parts:
+            present = path in verified or path.is_file()
+            if not present and "ExtractedFonts" in path.parts:
                 candidate = DATA_DIR / "ExtractedFonts" / path.parent.name / path.name
                 try:
                     if candidate.is_file() and file_hash(candidate) == digest:
                         path = candidate
+                        present = True
                 except OSError:
                     pass
-            missing = not path.is_file() or verified.get(path, digest) != digest
+            missing = not present or verified.get(path, digest) != digest
             if row["missing"] and not missing and path not in verified:
                 try:
                     missing = file_hash(path) != digest
@@ -888,7 +925,7 @@ def copy_verified(src, directory, stem, digest, *, created=None, cancel=None):
     raise FileExistsError("כבר קיים קובץ אחר בשם זה")
 
 
-def read_source(db, src, installed, digest, cancel=None):
+def read_source(db, src, installed, digest, cancel=None, *, cache_db=None, data=None):
     if src.suffix.lower() in {".ttc", ".otc"}:
         cached = db.cached_faces(digest, cancel)
         # None denotes a pre-manifest cache. An empty result denotes a failed integrity check.
@@ -901,12 +938,22 @@ def read_source(db, src, installed, digest, cancel=None):
             cache_root=db.preview_dir,
         )
     old = db.lookup(digest)
+    cache = cache_db or db
+    if old is None and cache is not db:
+        old = cache.lookup(digest)
     if old and old["language_revision"] >= LANGUAGE_REVISION and old["variant"] is not None:
         family, style, weight = old["family"], old["subfamily"], old["weight"]
         languages = json.loads(old["languages"])
         version, variant = old["version"], old["variant"]
     else:
-        family, style, weight, languages, version, variant, _ = font_metadata(src)[0]
+        metadata = cache.preview_metadata.get(digest)
+        if metadata is None:
+            metadata = font_metadata(src, data=data)[0]
+            if db.preview_dir:
+                cache.preview_metadata[digest] = metadata
+                if len(cache.preview_metadata) > 8192:
+                    cache.preview_metadata.popitem(last=False)
+        family, style, weight, languages, version, variant, _ = metadata
     dest = src
     if not installed and db.preview_dir is None and not is_within_directory(src, LIBRARY_DIR):
         previous = Path(old["path"]) if old else None
@@ -922,10 +969,13 @@ def read_source(db, src, installed, digest, cancel=None):
     return [(family, style, weight, languages, version, variant, 0, dest, digest)]
 
 
-def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installed=False):
+def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installed=False, cache_db=None):
     """Discover files incrementally and report bounded details for failed imports."""
     sources = {}
     verified = {}
+    unchanged = db.unchanged_files() if reconcile else {}
+    started_changes = db.conn.total_changes
+    previews = (cache_db or db).preview_files if db.preview_dir else None
     installed_digests = set()
     result = dict(found=0, imported=0, duplicates=0, skipped=0, errors=[], system_complete=False, matched={})
     system_ok = include_installed
@@ -935,9 +985,10 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
         if len(result["errors"]) < 12:
             result["errors"].append(f"{path} — {exc}")
 
-    def add(path, installed):
+    def add(path, installed, info=None):
         if path.suffix.lower() in EXTENSIONS:
-            sources[path] = installed or sources.get(path, False)
+            prev = sources.get(path)
+            sources[path] = (installed or bool(prev and prev[0]), info or (prev and prev[1]))
 
     def discover(root, installed):
         def failed(exc):
@@ -965,7 +1016,7 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
                                     if subdir != DATA_DIR and not subdir.is_junction():
                                         pending.append(subdir)
                             elif entry.is_file() and entry.name.lower().endswith(tuple(EXTENSIONS)):
-                                add(Path(entry.path), installed)
+                                add(Path(entry.path), installed, entry.stat() if os.name == "nt" else None)
                         except OSError as exc:
                             failed(exc)
             except OSError as exc:
@@ -988,21 +1039,50 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
     total = result["found"] = len(sources)
     progress(0, max(total, 1), f"נמצאו {total:,} קבצים. מתחיל בדיקה…")
     last = time.monotonic()
-    for i, (src, is_installed) in enumerate(sources.items(), 1):
+    for i, (src, (is_installed, info)) in enumerate(sources.items(), 1):
         if cancel.is_set():
             break
         try:
-            digest = file_hash(src, cancel)
-            verified[src] = digest
-            records = read_source(db, src, is_installed, digest, cancel)
             collection = src.suffix.lower() in {".ttc", ".otc"}
-            added = db.store(records, src, is_installed, digest if collection else None)
-            if not reconcile:
-                result["matched"].update((record[-1], str(src)) for record in records)
-            if is_installed:
-                installed_digests.update(record[-1] for record in records)
-            result["imported"] += added
-            result["duplicates"] += len(records) - added
+            cached = unchanged.get(str(src)) if not collection else None
+            info = info or src.stat()
+            stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if cached and cached[:3] == stamp:
+                digest = cached[3]
+                result["duplicates"] += 1
+                if is_installed:
+                    installed_digests.add(digest)
+            else:
+                data = None
+                previous = previews.get(src) if previews is not None and not collection else None
+                if previous and previous[:3] == stamp:
+                    digest = previous[3]
+                elif not collection and info.st_size <= 4 * 1024 * 1024:
+                    # Read once for the fingerprint and the parser. Bound memory
+                    # even if the file grows while the directory is being scanned.
+                    with src.open("rb") as stream:
+                        data = stream.read(info.st_size + 1)
+                    if len(data) != info.st_size:
+                        raise ValueError("קובץ הגופן השתנה בזמן הסריקה")
+                    digest = hashlib.sha256(data).hexdigest()
+                    checkpoint(cancel)
+                else:
+                    digest = file_hash(src, cancel)
+                records = read_source(db, src, is_installed, digest, cancel, cache_db=cache_db, data=data)
+                data = None
+                if previews is not None and not collection:
+                    previews[src] = (*stamp, digest)
+                    previews.move_to_end(src)
+                    if len(previews) > 8192:
+                        previews.popitem(last=False)
+                added = db.store(records, src, is_installed, digest if collection else None, source_stat=info)
+                if not reconcile:
+                    result["matched"].update((record[-1], str(src)) for record in records)
+                if is_installed:
+                    installed_digests.update(record[-1] for record in records)
+                result["imported"] += added
+                result["duplicates"] += len(records) - added
+            verified[src] = digest
         except ScanCancelled:
             break
         except sqlite3.Error:
@@ -1022,6 +1102,7 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
         db.reconcile(verified, installed_digests if system_ok else None, cancel)
     result["cancelled"] = cancel.is_set()
     result["system_complete"] = bool(system_ok and not result["cancelled"])
+    result["changed"] = db.conn.total_changes != started_changes
     return result
 
 

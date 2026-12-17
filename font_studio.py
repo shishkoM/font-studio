@@ -15,6 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QEasingCurve,
     QItemSelectionModel,
     QModelIndex,
     QObject,
@@ -27,6 +28,7 @@ from PySide6.QtCore import (
     QThreadPool,
     QTimer,
     QUrl,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -90,7 +92,8 @@ from font_library import (
     update_windows_font,
     version_key,
 )
-from font_scripts import map_preview_hebrew, preview_encoding
+from font_preview import Sample, canvas, preview_bytes, raster
+from font_scripts import preview_encoding
 
 APP_NAME = "Font Studio"
 APP_TITLE = APP_NAME
@@ -323,36 +326,17 @@ def populate_versions(combo, style, digest):
     combo.setEnabled(any(not file["missing"] for file in style["versions"]))
 
 
-def preview_bytes(data, digest, *, encoding=None):
-    """Give parallel versions distinct temporary names so Qt resolves the selected outlines."""
-    from io import BytesIO
-
-    from fontTools.ttLib import TTFont
-
-    alias = "FS" + digest[:20]
-    with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
-        if encoding:
-            map_preview_hebrew(font, encoding)
-        names = font["name"]
-        for record in names.names:
-            if record.nameID in (1, 3, 4, 6, 16, 18, 21, 25):
-                record.string = alias.encode(record.getEncoding())
-        out = BytesIO()
-        font.save(out)
-        return out.getvalue()
-
-
 class PreviewFonts:
     """Share a bounded set of in-memory fonts across the list and both dialogs."""
 
-    MAX_FONTS = 128
-    MAX_BYTES = 96 * 1024 * 1024
+    MAX_FONTS = 16
+    MAX_BYTES = 16 * 1024 * 1024
 
     def __init__(self):
         self.cache = OrderedDict()
         self.cached_bytes = 0
 
-    def get(self, face, size):
+    def get(self, face, size, *, prepared=None):
         path = face.get("path")
         if not path:
             return None
@@ -365,14 +349,14 @@ class PreviewFonts:
             # Registering a file path lets Qt keep a Windows file mapping open
             # even after unregistering the font. Close the file before previewing.
             try:
-                data = Path(path).read_bytes()
+                data = prepared if prepared is not None else Path(path).read_bytes()
             except OSError:
                 return None
             while self.cache and (
                 len(self.cache) >= self.MAX_FONTS or self.cached_bytes + len(data) > self.MAX_BYTES
             ):
                 self._evict_oldest()
-            if alias:
+            if alias and prepared is None:
                 try:
                     data = preview_bytes(data, face.get("digest") or face["sha256"], encoding=encoding)
                 except Exception:
@@ -417,10 +401,14 @@ def preview_sample(owner, p, box, face, size):
     font = owner.fonts.get(face, size) if not face.get("missing") or "digest" in face else None
     if not font:
         return False
-    sample = owner.sample_text(face)
+    paint_sample(p, box, font, owner.sample_text(face), owner.preview_color())
+    return True
+
+
+def paint_sample(p, box, font, sample, color):
     rtl = any("\u0590" <= ch <= "\u08ff" for ch in sample)
     p.setFont(font)
-    p.setPen(QColor(owner.preview_color()))
+    p.setPen(QColor(color))
     p.drawText(
         box,
         Qt.AlignVCenter
@@ -430,7 +418,6 @@ def preview_sample(owner, p, box, face, size):
         | (Qt.TextForceRightToLeft if rtl else Qt.TextForceLeftToRight),
         QFontMetrics(font).elidedText(sample, Qt.ElideRight, box.width()),
     )
-    return True
 
 
 def glyph(p, name, box, color, filled=False):
@@ -525,6 +512,14 @@ class FamilyDelegate(QStyledItemDelegate):
         super().__init__(owner)
         self.owner = owner
 
+        self.headers = OrderedDict()
+        self.header_bytes = 0
+        owner.model.modelReset.connect(self.reset_headers)
+
+    def reset_headers(self):
+        self.headers.clear()
+        self.header_bytes = 0
+
     def sizeHint(self, option, index):
         px = self.owner.preview_slider.value() * self.owner.logicalDpiY() / 72
         return QSize(1, max(102, int(px * 1.55) + 55))
@@ -568,6 +563,40 @@ class FamilyDelegate(QStyledItemDelegate):
         p.fillRect(rect.left() + 16, rect.bottom(), rect.width() - 32, 1, QColor(c["line"]))
         if selected:
             p.fillRect(rect.right() - 2, rect.top(), 3, rect.height(), QColor(c["accent"]))
+        # Text metrics, icons and version summaries are identical while a
+        # row moves. Cache just the transparent header, not full-window bitmaps.
+        pointer = self.owner.list.pointer
+        action = next((name for name, area in a.items() if hovered and area.contains(pointer)), None)
+        scale = self.owner.list.devicePixelRatioF()
+        key = (row["digest"], rect.width(), scale, selected, action, c["bg"])
+        if key not in self.headers:
+            header = QPixmap(round(rect.width() * scale), round(42 * scale))
+            header.setDevicePixelRatio(scale)
+            header.fill(Qt.transparent)
+            hp = QPainter(header)
+            try:
+                self.draw_header(hp, rect.width(), row, selected, action)
+            finally:
+                hp.end()
+            self.headers[key] = header
+            self.header_bytes += header.width() * header.height() * 4
+            while len(self.headers) > 1 and self.header_bytes > 4 * 1024 * 1024:
+                _, old = self.headers.popitem(last=False)
+                self.header_bytes -= old.width() * old.height() * 4
+        else:
+            self.headers.move_to_end(key)
+        p.drawPixmap(rect.topLeft(), self.headers[key])
+        if not self.owner.list.samples.draw(p, a["preview"], row):
+            p.setPen(QColor(c["warn"]))
+            p.drawText(
+                a["preview"],
+                Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute,
+                "קובץ הגופן לא נמצא במיקום השמור" if not row["path"] else "לא ניתן להציג את הגופן",
+            )
+
+    def draw_header(self, p, width, row, selected, action):
+        c = self.owner.colors
+        a = self.areas(QRect(0, 0, width, 42))
         p.setRenderHint(QPainter.Antialiasing)
 
         def label(box, text, size, color, bold=False, center=False):
@@ -580,7 +609,7 @@ class FamilyDelegate(QStyledItemDelegate):
             p.drawText(box, align, QFontMetrics(font).elidedText(text, Qt.ElideRight, box.width()))
 
         def hot(name):
-            return hovered and a[name].contains(self.owner.list.pointer)
+            return action == name
 
         def chip(box, color):
             p.setPen(Qt.NoPen)
@@ -622,14 +651,6 @@ class FamilyDelegate(QStyledItemDelegate):
             True,
         )
         glyph(p, "chevron", QRect(a["styles"].x() + 7, a["styles"].y() + 8, 14, 14), c["sub"])
-        if not preview_sample(self.owner, p, a["preview"], row, self.owner.preview_slider.value()):
-            label(
-                a["preview"],
-                "קובץ הגופן לא נמצא במיקום השמור" if not row["path"] else "לא ניתן להציג את הגופן",
-                14,
-                c["warn"],
-            )
-
         label(a["try"], "התנסות", 13, c["accent"] if hot("try") else c["sub"], True, True)
         if not self.owner.preview_dir:
             favorite = row["favorite"]
@@ -673,12 +694,172 @@ class FamilyDelegate(QStyledItemDelegate):
             )
 
 
+class SampleQueue(QObject):
+    """One job at a time, visible first. Scrolling replaces the waiting list."""
+
+    MAX_BYTES = 12 * 1024 * 1024
+    MAX_ITEMS = 80
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        self.owner = view.owner
+        self.images = OrderedDict()
+        self.bytes = 0
+        self.running = None
+        self.pending = []
+        self.wanted = {}
+        self.stopped = False
+        self.timer = QTimer(self, singleShot=True, interval=0)
+        self.timer.timeout.connect(self.plan)
+        self.previous_top = 0
+        view.verticalScrollBar().valueChanged.connect(self.schedule)
+        view.model().modelReset.connect(self.reset)
+
+    def reset(self):
+        self.pending.clear()
+        self.wanted.clear()
+        self.schedule()
+
+    def schedule(self, *args):
+        if not self.stopped and not self.timer.isActive():
+            self.timer.start()
+
+    def key(self, row, box):
+        size = round(self.owner.preview_slider.value() * self.view.logicalDpiY() / 72)
+        return Sample(
+            row["path"],
+            row["digest"],
+            preview_encoding(row["languages"]),
+            row["multi"],
+            self.owner.sample_text(row),
+            self.owner.preview_color(),
+            size,
+            box.width(),
+            box.height(),
+            self.view.devicePixelRatioF(),
+        )
+
+    def draw(self, painter, box, row):
+        if not row["path"]:
+            return False
+        key = self.key(row, box)
+        if key not in self.images:
+            if key not in self.wanted:
+                self.schedule()
+            return True
+        self.images.move_to_end(key)
+        image = self.images[key]
+        if image is None:
+            return False
+        painter.drawImage(box.topLeft(), image)
+        return True
+
+    def plan(self):
+        view = self.view
+        self.pending.clear()
+        self.wanted.clear()
+        if self.stopped or not view.isVisible() or not self.owner.model.items:
+            return
+        viewport = view.viewport()
+        top = view.indexAt(QPoint(viewport.width() // 2, 1))
+        if not top.isValid():
+            return
+        rect = view.visualRect(top)
+        box = FamilyDelegate.areas(rect)["preview"]
+        if rect.height() <= 0 or box.isEmpty():
+            return
+        first = top.row()
+        count = len(self.owner.model.items)
+        end = min(count, first + (viewport.height() - rect.y() + rect.height() - 1) // rect.height())
+        after = range(end, min(count, end + 5))
+        before = range(first - 1, max(-1, first - 6), -1)
+        ahead, behind = (after, before) if first >= self.previous_top else (before, after)
+        self.previous_top = first
+        scale = view.devicePixelRatioF()
+        cost = max(1, round(box.width() * scale) * round(box.height() * scale) * 4)
+        # At very high DPI do not let prefetch evict a still-visible line.
+        self.budget = max(self.MAX_BYTES, (end - first) * cost)
+        room = max(0, self.budget // cost - (end - first))
+        order = [*range(first, end), *[*ahead, *behind][:room]]
+        for i in order:
+            row = self.owner.model.items[i]
+            if not row["path"]:
+                continue
+            key = self.key(row, box)
+            if key in self.images:
+                if first <= i < end:
+                    self.images.move_to_end(key)
+                continue
+            self.wanted[key] = i
+            if key != self.running:
+                self.pending.append(key)
+        self.start_next()
+
+    def start_next(self):
+        if self.stopped or self.running is not None or not self.pending or self.timer.isActive():
+            return
+        key = self.running = self.pending.pop(0)
+        worker = Worker(lambda progress: raster(key))
+        worker.signals.done.connect(self.ready, Qt.QueuedConnection)
+        self.owner.pool.start(worker)
+
+    def ready(self, result):
+        key = self.running
+        self.running = None
+        if self.stopped:
+            return
+        index = self.wanted.pop(key, None)
+        if index is not None and index < len(self.owner.model.items):
+            row = self.owner.model.items[index]
+            rect = self.view.visualRect(self.owner.model.index(index))
+            box = FamilyDelegate.areas(rect)["preview"]
+            if self.key(row, box) == key:
+                image = self.shaped(row, key, result) if isinstance(result, bytes) else result
+                used = image.sizeInBytes() if image is not None else 0
+                while self.images and (len(self.images) >= self.MAX_ITEMS or self.bytes + used > self.budget):
+                    _, old = self.images.popitem(last=False)
+                    if old is not None:
+                        self.bytes -= old.sizeInBytes()
+                self.images[key] = image
+                self.bytes += used
+                if box.intersects(self.view.viewport().rect()):
+                    self.view.viewport().update(box)
+        self.start_next()
+
+    def shaped(self, row, key, data):
+        font = self.owner.fonts.get(row, self.owner.preview_slider.value(), prepared=data)
+        if not font:
+            return None
+        image = canvas(key)
+        image.setDevicePixelRatio(key.scale)
+        font.setPixelSize(key.pixels)
+        p = QPainter(image)
+        try:
+            paint_sample(p, QRect(0, 0, key.width, key.height), font, key.text, key.color)
+        finally:
+            p.end()
+        return image
+
+    def clear(self):
+        self.timer.stop()
+        self.images.clear()
+        self.bytes = 0
+        self.pending.clear()
+        self.wanted.clear()
+
+    def shutdown(self):
+        self.stopped = True
+        self.clear()
+
+
 class FamilyList(QListView):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
         self.pointer = self.viewport().rect().topLeft()
         self.pressed_action = None
+        self.hover_action = None
         self.setModel(owner.model)
         self.setItemDelegate(FamilyDelegate(owner))
         self.setUniformItemSizes(True)
@@ -690,6 +871,62 @@ class FamilyList(QListView):
         self.customContextMenuRequested.connect(owner.context_menu)
         self.selectionModel().selectionChanged.connect(owner.on_selection)
         self.setObjectName("fontList")
+        self.samples = SampleQueue(self)
+        self.wheel = QVariantAnimation(self)
+        self.wheel.setDuration(122)
+        self.wheel.setEasingCurve(QEasingCurve.OutQuad)
+        self.wheel.valueChanged.connect(self.wheel_step)
+        self.animating = False
+        self.verticalScrollBar().sliderPressed.connect(self.wheel.stop)
+        self.verticalScrollBar().valueChanged.connect(self.external_scroll)
+        owner.model.modelAboutToBeReset.connect(self.wheel.stop)
+
+    def external_scroll(self, value):
+        if not self.animating:
+            self.wheel.stop()
+
+    def wheel_step(self, value):
+        if (
+            self.wheel.state() == QVariantAnimation.Running
+            or self.wheel.currentTime() == self.wheel.duration()
+        ):
+            self.animating = True
+            try:
+                self.verticalScrollBar().setValue(round(value))
+            finally:
+                self.animating = False
+
+    def wheelEvent(self, event):
+        bar = self.verticalScrollBar()
+        delta = event.angleDelta().y()
+        pixels = event.pixelDelta().y()
+        if event.modifiers() or not bar.maximum() or not (pixels or delta):
+            self.wheel.stop()
+            super().wheelEvent(event)
+            return
+        current = bar.value()
+        remaining = self.wheel.endValue() - current if self.wheel.state() == QVariantAnimation.Running else 0
+        self.wheel.stop()
+        if pixels:
+            # A precision touchpad supplies a continuous stream, including its own inertia.
+            bar.setValue(current - pixels)
+        else:
+            step = min(bar.pageStep(), QApplication.wheelScrollLines() * 56)
+            movement = -delta * step / 120
+            if remaining * movement > 0:
+                movement += remaining
+            # Never build up a backlog of wheel ticks; reverse direction immediately.
+            limit = max(step, bar.pageStep())
+            target = max(
+                bar.minimum(), min(bar.maximum(), current + max(-limit, min(limit, round(movement))))
+            )
+            if current != target:
+                with QSignalBlocker(self.wheel):
+                    self.wheel.setStartValue(current)
+                    self.wheel.setEndValue(target)
+                    self.wheel.setCurrentTime(0)
+                self.wheel.start()
+        event.accept()
 
     def action_at(self, pos):
         index = self.indexAt(pos)
@@ -707,12 +944,15 @@ class FamilyList(QListView):
     def mouseMoveEvent(self, event):
         self.pointer = event.position().toPoint()
         index, key = self.action_at(self.pointer)
-        self.viewport().setCursor(Qt.PointingHandCursor if key else Qt.ArrowCursor)
-        if index.isValid():
-            self.viewport().update(self.visualRect(index))
+        if key != self.hover_action:
+            self.hover_action = key
+            self.viewport().setCursor(Qt.PointingHandCursor if key else Qt.ArrowCursor)
+            if index.isValid():
+                self.viewport().update(self.visualRect(index))
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event):
+        self.wheel.stop()
         index, key = self.action_at(event.position().toPoint())
         if key and event.button() == Qt.LeftButton:
             self.pressed_action = (index, key)
@@ -1812,6 +2052,9 @@ class FontStudio(QMainWindow):
         self.update_navigation(visible)
         selection = self.list.selectionModel()
         scroll = self.list.verticalScrollBar().value()
+        top = self.list.indexAt(QPoint(self.list.viewport().width() // 2, 1))
+        anchor = top.data() if keep_scroll and top.isValid() else None
+        offset = self.list.visualRect(top).y() if anchor else 0
         current = self.list.currentIndex().data()
         with QSignalBlocker(selection):
             self.model.replace(rows)
@@ -1823,6 +2066,15 @@ class FontStudio(QMainWindow):
                         selection.setCurrentIndex(self.model.index(i), QItemSelectionModel.NoUpdate)
         if keep_scroll:
             self.list.doItemsLayout()
+            if anchor:
+                for i, row in enumerate(rows):
+                    if row["family"] == anchor:
+                        scroll = (
+                            self.list.verticalScrollBar().value()
+                            + self.list.visualRect(self.model.index(i)).y()
+                            - offset
+                        )
+                        break
         self.list.verticalScrollBar().setValue(scroll if keep_scroll else 0)
         self.stack.setCurrentIndex(0 if rows else 1)
         self.results.setText("משפחה אחת" if len(rows) == 1 else f"{len(rows):,} משפחות")
@@ -2177,7 +2429,13 @@ class FontStudio(QMainWindow):
                 elif not automatic:
                     db.backup(cancel)
                 result = scan_fonts(
-                    target, roots, cancel, progress, reconcile=reconcile, include_installed=include_installed
+                    target,
+                    roots,
+                    cancel,
+                    progress,
+                    reconcile=reconcile,
+                    include_installed=include_installed,
+                    cache_db=db,
                 )
                 result.update(
                     automatic=automatic,
@@ -2195,6 +2453,8 @@ class FontStudio(QMainWindow):
                         result["cancelled"] = True
                         if preview or stop.is_set():
                             return result, []
+                if automatic and not result["changed"]:
+                    return result, None
                 catalog = target.catalog(stop)
                 if preview and os.name != "nt":
                     installed = {f["sha256"] for group in known for f in files_in(group) if f["installed"]}
@@ -2272,6 +2532,7 @@ class FontStudio(QMainWindow):
                 self.list.verticalScrollBar().value(),
             )
         self.clear_selection()
+        self.list.samples.clear()
         self.fonts.clear()
         self.release_preview()
         self.scope = result
@@ -2312,6 +2573,7 @@ class FontStudio(QMainWindow):
         if not self.scope:
             return
         self.clear_selection()
+        self.list.samples.clear()
         self.fonts.clear()
         self.release_preview()
         self.scope = None
@@ -2369,7 +2631,8 @@ class FontStudio(QMainWindow):
             return
         if result["reconcile"]:
             self.maintenance_due = False
-            self.load_catalog(catalog)
+            if catalog is not None:
+                self.load_catalog(catalog)
             if not result["skipped"]:
                 self.settings["last_scan_done"] = True
             if result["system_complete"]:
@@ -2498,6 +2761,7 @@ class FontStudio(QMainWindow):
         self.startup_timer.stop()
         self.search_timer.stop()
         self.persist()
+        self.list.samples.shutdown()
         self.fonts.clear()
         self.release_preview()
         if self.db is not None:
