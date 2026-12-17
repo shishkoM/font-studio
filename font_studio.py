@@ -499,7 +499,7 @@ class FamilyDelegate(QStyledItemDelegate):
             active = hot("install")
             chip(box, c["accent"] if active else c["action"])
             color = c["on_accent"] if active else c["accent"]
-            text = f"השלמה ({group['installable']})" if group["installed"] else "התקנה"
+            text = f"התקנה ({group['installable']})" if group["installed"] else "התקנה"
             if group["installed"]:
                 label(box, text, 13, color, True, True)
             else:
@@ -592,12 +592,18 @@ class FamilyList(QListView):
             index, key = self.action_at(event.pos())
             if index.isValid():
                 row = index.data(FontListModel.FamilyRole)
+                group = row.get("whole", row)
+                install_tip = status_text(group)
+                if remaining := group["installable"]:
+                    install_tip += (
+                        " · נותר משקל אחד להתקנה" if remaining == 1 else f" · נותרו {remaining} משקלים להתקנה"
+                    )
                 tip = {
                     "favorite": "הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים",
                     "check": "סימון להשוואה או ביטול הסימון",
                     "try": "התנסות בגופן · Enter",
                     "styles": "תצוגת משקלים ומצב ההתקנה · F8",
-                    "install": status_text(row.get("whole", row)) + " · הצגת המשקלים להתקנה",
+                    "install": install_tip,
                 }
                 QToolTip.showText(
                     event.globalPos(),
