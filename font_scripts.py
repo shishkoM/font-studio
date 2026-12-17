@@ -36,7 +36,7 @@ for layout in LEGACY_LAYOUTS.values():
 CMAP_ORDER = ((3, 10), (0, 6), (0, 4), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0), (3, 0))
 
 
-def scan_map(font):
+def scan_map(font, keys=LETTER_KEYS):
     """Read just the letters and script-range witnesses used by the scanner.
 
     Resolving the full Unicode cmap via glyph names can make fontTools build
@@ -86,7 +86,7 @@ def scan_map(font):
     else:
         return None
     result = {}
-    for point in LETTER_KEYS:
+    for point in keys:
         i = bisect_left(ends, point)
         if i < count and begins[i] <= point and (gid := lookup(point, i)):
             result[point] = gid

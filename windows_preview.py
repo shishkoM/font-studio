@@ -1,99 +1,109 @@
-"""Render a single Windows preview without retaining a DirectWrite font engine.
+"""Draw the selected file's outlines without registering fonts in the Windows process."""
 
-GDI+ reads a private collection from memory. All native objects are scoped
-to one call, including the bitmap that borrows the output QImage's pixels.
-"""
+from io import BytesIO
+from struct import unpack_from
 
-import atexit
-import ctypes as c
-import threading
-from contextlib import ExitStack
+from fontTools.pens.qtPen import QtPen
+from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables._g_l_y_f import Glyph
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath
 
-from PySide6.QtGui import QColor
-
-
-class StartupInput(c.Structure):
-    _fields_ = [
-        ("version", c.c_uint),
-        ("callback", c.c_void_p),
-        ("no_thread", c.c_int),
-        ("no_codecs", c.c_int),
-    ]
+from font_scripts import LEGACY_LAYOUTS, SYMBOL_TAG, scan_map, source_map
 
 
-gdip = c.WinDLL("gdiplus.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
-token = c.c_void_p()
-lock = threading.Lock()
-if gdip.GdiplusStartup(c.byref(token), c.byref(StartupInput(1, None, 0, 1)), None):
-    raise OSError("GDI+ startup failed")
+def outlines(font, points):
+    """Read just the requested TrueType outlines and advances.
 
-
-@atexit.register
-def shutdown():
-    # A window may close while its last preview is still being drawn.
-    with lock:
-        if token:
-            gdip.GdiplusShutdown(token)
-            token.value = None
-
-
-def check(status):
-    if status:
-        raise OSError(f"GDI+ status {status}")
+    Fall back to fontTools' regular glyph set for components, uncommon cmap
+    formats and PostScript curves. Never look up a face by its family name.
+    """
+    compact = scan_map(font, points)
+    result = {}
+    if compact:
+        cmap, _ = compact
+        head = font.getTableData("head")
+        long_offsets = unpack_from(">h", head, 50)[0]
+        offsets, data = font.getTableData("loca"), font.getTableData("glyf")
+        widths = font.getTableData("hmtx")
+        count = unpack_from(">H", font.getTableData("hhea"), 34)[0]
+        for point, gid in cmap.items():
+            if point not in points:
+                continue
+            if long_offsets:
+                start, end = unpack_from(">II", offsets, gid * 4)
+            else:
+                start, end = (2 * n for n in unpack_from(">HH", offsets, gid * 2))
+            if end <= start or end > len(data) or unpack_from(">h", data, start)[0] <= 0:
+                continue
+            width = unpack_from(">H", widths, min(gid, count - 1) * 4)[0]
+            path = QPainterPath()
+            Glyph(data[start:end]).draw(QtPen(None, path), None)
+            result[point] = (path, width)
+    remaining = points - result.keys()
+    if remaining:
+        names = source_map(font)
+        glyphs = font.getGlyphSet()
+        for point in remaining:
+            if point not in names:
+                return None
+            glyph = glyphs[names[point]]
+            path = QPainterPath()
+            glyph.draw(QtPen(glyphs, path))
+            result[point] = (path, glyph.width)
+    return result
 
 
 def render(spec, image, data, rtl):
-    """Only the image survives this call. An unsupported face uses Qt layout instead."""
-    with lock, ExitStack() as resources:
-        if not token or image.isNull() or len(data) > 0x7FFFFFFF:
+    layout = LEGACY_LAYOUTS.get(spec.encoding, {})
+    points = {ch: layout.get(ord(ch), ord(ch)) for ch in spec.text if ch != " "}
+    if not points or image.isNull():
+        return None
+    with TTFont(BytesIO(data), lazy=True) as font:
+        em = unpack_from(">H", font.getTableData("head"), 18)[0]
+        up, down = unpack_from(">hh", font.getTableData("hhea"), 4)
+        paths = outlines(font, set(points.values()))
+        if not paths:
             return None
-        collection, family, font = c.c_void_p(), c.c_void_p(), c.c_void_p()
-        check(gdip.GdipNewPrivateFontCollection(c.byref(collection)))
-        resources.callback(gdip.GdipDeletePrivateFontCollection, c.byref(collection))
-        check(gdip.GdipPrivateAddMemoryFont(collection, c.c_char_p(data), len(data)))
-        count = c.c_int()
-        check(gdip.GdipGetFontCollectionFamilyList(collection, 1, c.byref(family), c.byref(count)))
-        if not count.value or not family:
-            return None
-        # On Windows this is a borrowed pointer into the collection. The
-        # collection frees its families after we dispose the dependent font.
-        # Only a separately cloned family would need GdipDeleteFontFamily.
-        size = c.c_float(spec.pixels * spec.scale)
-        # One face per library file. Some families contain only bold or italic.
-        available = c.c_int()
-        for style in (0, 1, 2, 3):
-            check(gdip.GdipIsStyleAvailable(family, style, c.byref(available)))
-            if available.value:
-                check(gdip.GdipCreateFont(family, size, style, 2, c.byref(font)))  # UnitPixel
-                break
-        if not font:
-            return None
-        resources.callback(gdip.GdipDeleteFont, font)
-
-        bitmap, graphics, brush, fmt = (c.c_void_p() for _ in range(4))
-        pixels = c.c_ubyte.from_buffer(image.bits())
-        check(
-            gdip.GdipCreateBitmapFromScan0(
-                image.width(),
-                image.height(),
-                image.bytesPerLine(),
-                0xE200B,  # PixelFormat32bppPARGB
-                c.byref(pixels),
-                c.byref(bitmap),
-            )
-        )
-        resources.callback(gdip.GdipDisposeImage, bitmap)
-        check(gdip.GdipGetImageGraphicsContext(bitmap, c.byref(graphics)))
-        resources.callback(gdip.GdipDeleteGraphics, graphics)
-        check(gdip.GdipSetTextRenderingHint(graphics, 4))  # grayscale antialiasing on transparent pixels
-        check(gdip.GdipCreateSolidFill(c.c_uint(QColor(spec.color).rgba()), c.byref(brush)))
-        resources.callback(gdip.GdipDeleteBrush, brush)
-        check(gdip.GdipCreateStringFormat(0x1000 | int(rtl), 0, c.byref(fmt)))  # no wrap, optional RTL
-        resources.callback(gdip.GdipDeleteStringFormat, fmt)
-        check(gdip.GdipSetStringFormatAlign(fmt, 0 if rtl else 2))
-        check(gdip.GdipSetStringFormatLineAlign(fmt, 1))
-        check(gdip.GdipSetStringFormatTrimming(fmt, 3))  # character ellipsis
-        bounds = (c.c_float * 4)(0, 0, image.width(), image.height())
-        check(gdip.GdipDrawString(graphics, c.c_wchar_p(spec.text), -1, font, bounds, fmt, brush))
+        space = 0xF020 if spec.encoding == SYMBOL_TAG else 32
+        compact = scan_map(font, {space})
+        advance = em * 0.27
+        if compact and (gid := compact[0].get(space)):
+            count = unpack_from(">H", font.getTableData("hhea"), 34)[0]
+            advance = unpack_from(">H", font.getTableData("hmtx"), min(count - 1, gid) * 4)[0]
+    scale = spec.pixels * spec.scale / em
+    for path, _ in paths.values():
+        path.setFillRule(Qt.WindingFill)
+    line = [paths[points[ch]] if ch != " " else (None, advance) for ch in spec.text]
+    width = sum(step for _, step in line)
+    available = image.width() / scale
+    elide = width > available
+    if elide:
+        while line and width + em > available:
+            width -= line.pop()[1]
+    x = available if rtl else available - width - (em if elide else 0)
+    y = (image.height() + (up + down) * scale) / 2
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(spec.color)
+        painter.translate(0, y)
+        painter.scale(scale, -scale)
+        for path, step in line:
+            if rtl:
+                x -= step
+            if path:
+                painter.fillPath(path.translated(x, 0), color)
+            if not rtl:
+                x += step
+        if elide:
+            painter.resetTransform()
+            dots = QFont()
+            dots.setPixelSize(round(spec.pixels * spec.scale * 0.8))
+            painter.setFont(dots)
+            painter.setPen(color)
+            painter.drawText(QPointF((x - em if rtl else x) * scale, y), "…")
+    finally:
+        painter.end()
     image.setDevicePixelRatio(spec.scale)
     return image

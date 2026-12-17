@@ -453,7 +453,10 @@ class WindowTests(LibraryCase):
             )
             self.assertTrue(font.familyName().startswith("FS"))
             self.assertEqual(len(ids), len(HEBREW))
-            self.assertTrue(all(ids), (family, row["languages"], font.familyName(), ids))
+            self.assertTrue(
+                all(ids),
+                (family, row["languages"], font.familyName(), ids, bytes(font.fontTable("cmap"))[:68].hex()),
+            )
             # Test the actual scrolling path separately from the dialog's Qt font.
             key = w.list.samples.key(row, ui.QRect(0, 0, 850, 80))._replace(text=HEBREW)
             image = ui.raster(key)

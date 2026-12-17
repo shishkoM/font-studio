@@ -27,11 +27,11 @@ class Sample(NamedTuple):
     scale: float
 
 
-def preview_bytes(data, digest, *, encoding=None, prefix="FS"):
+def preview_bytes(data, digest, *, encoding=None):
     """Give parallel versions distinct names when they need global Qt registration."""
     from fontTools.ttLib import TTFont
 
-    alias = prefix + digest[:20]
+    alias = "FS" + digest[:20]
     with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
         if encoding:
             map_preview_hebrew(font, encoding)
@@ -66,25 +66,15 @@ def raster(spec):
         if len(spec.text) <= 256 and (rtl or re.fullmatch(r"[a-zA-Z0-9 ]+", spec.text)):
             try:
                 if os.name == "nt":
-                    # The Windows QRawFont backend can retain native font data
-                    # after a thumbnail has been evicted. Use a scoped collection.
                     from windows_preview import render
 
-                    # Windows can reuse outlines across private collections
-                    # with identical family names. Isolate parallel versions
-                    # from each other and from the dialog's Qt registrations.
-                    source = (
-                        preview_bytes(data, spec.digest, encoding=spec.encoding, prefix="FW")
-                        if spec.multi or spec.encoding
-                        else data
-                    )
-                    image = render(spec, canvas(spec), source, rtl)
+                    image = render(spec, canvas(spec), data, rtl)
                 else:
                     source = (
                         preview_bytes(data, spec.digest, encoding=spec.encoding) if spec.encoding else data
                     )
                     image = draw_line(spec, source, rtl)
-            except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
+            except Exception:
                 image = None
             if image is not None:
                 return image
