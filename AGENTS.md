@@ -1,0 +1,9 @@
+# Repository instructions
+
+## Mandatory change reporting for every agent
+
+- Before work, read [the project handoff](docs/DEVELOPMENT.md), [the change log](docs/AGENT-CHANGES.md) and the latest repository state. Confirm the branch, base commit, applicable decisions, issue or PR, build and release. Preserve other contributors' changes.
+- Report **every change** to the requester in Hebrew and record it in [docs/AGENT-CHANGES.md](docs/AGENT-CHANGES.md). Include all agents' work, even small edits, tests, documentation, configuration, dependency changes, renames, deletions, reverts, unsuccessful attempts, local changes and GitHub actions. A single entry can cover related changes if each action and responsible agent is clear. The entry covers its own creation.
+- For tracked changes include the entry in the same commit or PR. For other actions record the outcome promptly, including partial work before a pause or handoff. Append without rewriting earlier entries. Include Israel date and time, agent, branch and base SHA, affected paths, reason, result, tests run or skipped, risks, open work and links to available evidence. Update the handoff when an accepted decision or project status changes.
+- Distinguish local edits, pushed commits, merged code, CI results, published artifacts and verification on an actual installation. Check release triggers before pushing. Reporting does not authorize a build, release or merge.
+- Only include shareable technical details here. Keep secrets, personal data, raw logs, backups and private repository references out of public files. For owner-directed work, also record the change in the owner's private handoff log when access is available. If either log is inaccessible, send the full report privately to the requester, identify the pending entry, and complete it when access returns. Verify saved entries and provide a direct link in the final report.
