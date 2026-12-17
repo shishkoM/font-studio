@@ -81,14 +81,25 @@ from font_library import (
     ROOT,
     Database,
     ScanCancelled,
+    files_in,
     filter_catalog,
     folder_catalog,
     install_windows_font,
     notify_font_change,
     scan_fonts,
+    update_windows_font,
+    version_key,
 )
 
 APP_NAME = "Font Studio"
+APP_TITLE = APP_NAME
+if getattr(sys, "frozen", False):
+    try:
+        build = (Path(sys._MEIPASS) / "assets" / "fontstudio-build.txt").read_text(encoding="ascii").strip()
+        if build.isdecimal():
+            APP_TITLE += f" · בנייה {build}"
+    except (OSError, UnicodeError):
+        pass
 SAMPLE_SENTENCE = "דג סקרן שט לו בים זך אך לפתע פגש חבורה נחמדה שצצה כך"
 SAMPLE_ALPHABET = "אבגדהוזחטיכלמנסעפצקרשת"
 LANGUAGE_LABELS = [
@@ -192,8 +203,10 @@ class FontListModel(QAbstractListModel):
             return item.get("weight", item["family"])
         if role == Qt.ItemDataRole.AccessibleDescriptionRole:
             if "subfamily" in item:
+                if item["multi"]:
+                    return version_status(item)
                 return "מותקן" if item["installed"] else "חסר" if item["missing"] else "זמין להתקנה"
-            return f"{item['preview_subfamily']} · {status_text(item)}"
+            return f"{item['preview_subfamily']} · {status_text(item)} · {version_summary(item)}"
 
     def replace(self, items):
         self.beginResetModel()
@@ -214,6 +227,97 @@ def status_text(row):
     return status + (f" · חסרים {missing}" if missing else "")
 
 
+def version_name(file):
+    return file["version"] or "לא ידועה"
+
+
+def version_status(style):
+    if style["active"]:
+        versions = list(dict.fromkeys(version_name(v) for v in style["active"]))
+        text = ("מותקנת גרסה " if len(versions) == 1 else "מותקנות גרסאות ") + ", ".join(versions)
+        if style["update"]:
+            text += "   ·   זמינה " + version_name(style["update"])
+        return text
+    if style["missing"]:
+        return "קובץ חסר"
+    return "לא מותקן   ·   גרסה " + version_name(style["latest_file"])
+
+
+def version_summary(row):
+    styles = row.get("whole", row)["faces"]
+    installed = {version_name(v) for f in styles for v in f["active"]}
+    if len(installed) > 1:
+        count = sum(bool(f["active"]) for f in styles)
+        return f"{count} מתוך {len(styles)} מותקנים · כמה גרסאות"
+    if installed:
+        current = next(iter(installed))
+        if any(not f["active"] for f in styles):
+            count = sum(bool(f["active"]) for f in styles)
+            return f"מותקנת {current} ב־{count} מתוך {len(styles)}"
+        updates = {version_name(f["update"]) for f in styles if f["update"]}
+        return f"מותקנת {current}" + (f"   ·   זמינה {next(iter(updates))}" if len(updates) == 1 else "")
+    latest = {version_name(f["latest_file"]) for f in styles if f["latest_file"]}
+    if len(latest) == 1:
+        return "גרסה " + next(iter(latest))
+    return "כמה גרסאות" if latest else "חסרים קבצים"
+
+
+def populate_versions(combo, style, digest):
+    selected = -1
+    with QSignalBlocker(combo):
+        combo.clear()
+        seen = set()
+        for file in style["versions"]:
+            name = version_name(file)
+            status = (
+                "מותקנת"
+                if file["installed"]
+                else "קובץ חסר"
+                if file["missing"]
+                else (
+                    "החדשה ביותר"
+                    if style["latest_file"]
+                    and file["sha256"] == style["latest_file"]["sha256"]
+                    and style["multi"]
+                    and version_key(file["version"])
+                    else "זמינה"
+                )
+            )
+            item = f"גרסה {name}   ·   {status}"
+            label = item if item not in seen else item + f"   ·   קובץ {combo.count() + 1}"
+            seen.add(item)
+            combo.addItem(label, dict(file, multi=style["multi"]))
+            i = combo.count() - 1
+            combo.setItemData(i, file["path"], Qt.ToolTipRole)
+            if file["missing"]:
+                combo.model().item(i).setEnabled(False)
+            if not file["missing"] and file["sha256"] == digest:
+                selected = i
+        combo.setCurrentIndex(
+            selected
+            if selected >= 0
+            else next((i for i, v in enumerate(style["versions"]) if not v["missing"]), 0)
+        )
+    combo.setEnabled(any(not file["missing"] for file in style["versions"]))
+
+
+def preview_bytes(data, digest):
+    """Give parallel versions distinct temporary names so Qt resolves the selected outlines."""
+    from io import BytesIO
+
+    from fontTools.ttLib import TTFont
+
+    alias = "FS" + digest[:20]
+    with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
+        names = font["name"]
+        for record in names.names:
+            if record.nameID in (1, 3, 4, 6, 16, 18, 21, 25):
+                record.string = alias.encode(record.getEncoding())
+        out = BytesIO()
+        font.save(out)
+        return out.getvalue()
+
+
 class PreviewFonts:
     """Share a bounded set of in-memory fonts across the list and both dialogs."""
 
@@ -228,8 +332,9 @@ class PreviewFonts:
         path = face.get("path")
         if not path:
             return None
-        if path in self.cache:
-            self.cache.move_to_end(path)
+        key = (path, "version") if face.get("multi") else path
+        if key in self.cache:
+            self.cache.move_to_end(key)
         else:
             # Registering a file path lets Qt keep a Windows file mapping open
             # even after unregistering the font. Close the file before previewing.
@@ -241,12 +346,17 @@ class PreviewFonts:
                 len(self.cache) >= self.MAX_FONTS or self.cached_bytes + len(data) > self.MAX_BYTES
             ):
                 self._evict_oldest()
+            if face.get("multi"):
+                try:
+                    data = preview_bytes(data, face.get("digest") or face["sha256"])
+                except Exception:
+                    return None
             fid = QFontDatabase.addApplicationFontFromData(data)
             names = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
             used = len(data) if fid >= 0 else 0
-            self.cache[path] = (fid, names, used)
+            self.cache[key] = (fid, names, used)
             self.cached_bytes += used
-        _, names, _ = self.cache[path]
+        _, names, _ = self.cache[key]
         if not names:
             return None
         family = next((n for n in names if n.casefold() == face["family"].casefold()), names[0])
@@ -458,7 +568,14 @@ class FamilyDelegate(QStyledItemDelegate):
             p.drawLine(x + 4, y + 9, x + 8, y + 13)
             p.drawLine(x + 8, y + 13, x + 14, y + 5)
 
-        label(a["meta"], row["family"], 16, c["ink"], True)
+        meta = a["meta"]
+        summary = version_summary(row)
+        family_width = QFontMetrics(self.owner.font()).horizontalAdvance(row["family"])
+        budget = min(245, meta.width() - max(146, int(family_width * 1.5) + 18))
+        if budget >= 130:
+            label(QRect(meta.x(), meta.y(), budget, meta.height()), summary, 13, c["sub"], False, True)
+            meta = meta.adjusted(budget + 8, 0, 0, 0)
+        label(meta, row["family"], 16, c["ink"], True)
         count = row["count"]
         styles = "סגנון אחד" if count == 1 else f"{count} סגנונות"
         if hot("styles"):
@@ -492,7 +609,13 @@ class FamilyDelegate(QStyledItemDelegate):
             )
         group = row.get("whole", row)
         box = a["install"]
-        if group["installed"] == group["count"]:
+        if group["updates"] and not group["installable"] and not self.owner.preview_dir:
+            chip(box, c["action"])
+            managed = any(
+                f["update"] and len(f["active"]) == 1 and f["active"][0]["managed"] for f in group["faces"]
+            )
+            label(box, "עדכון" if managed else "גרסה חדשה", 13, c["accent"], True, True)
+        elif group["installed"] == group["count"]:
             glyph(p, "check", box.adjusted(71, 6, -15, -6), c["success"])
             label(box.adjusted(0, 0, -16, 0), "מותקן", 13, c["success"], True, True)
         elif group["installable"] and not self.owner.preview_dir:
@@ -593,7 +716,7 @@ class FamilyList(QListView):
             if index.isValid():
                 row = index.data(FontListModel.FamilyRole)
                 group = row.get("whole", row)
-                install_tip = status_text(group)
+                install_tip = status_text(group) + " · " + version_summary(group)
                 if remaining := group["installable"]:
                     install_tip += (
                         " · נותר משקל אחד להתקנה" if remaining == 1 else f" · נותרו {remaining} משקלים להתקנה"
@@ -602,12 +725,19 @@ class FamilyList(QListView):
                     "favorite": "הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים",
                     "check": "סימון להשוואה או ביטול הסימון",
                     "try": "התנסות בגופן · Enter",
-                    "styles": "תצוגת משקלים ומצב ההתקנה · F8",
+                    "styles": version_summary(group) + " · כל הגרסאות והמשקלים · F8",
                     "install": install_tip,
                 }
                 QToolTip.showText(
                     event.globalPos(),
-                    tip.get(key, row["family"] + " · " + row["preview_subfamily"]),
+                    tip.get(
+                        key,
+                        row["family"]
+                        + " · "
+                        + row["preview_subfamily"]
+                        + " · גרסה "
+                        + (row["preview_version"] or "לא ידועה"),
+                    ),
                     self.viewport(),
                 )
                 return True
@@ -655,12 +785,16 @@ class TryDialog(QDialog):
         top = QHBoxLayout()
         top.addWidget(QLabel("משקל"))
         self.weight = ComboBox()
-        for face in sorted_faces(row):
+        for face in sorted_faces(row.get("whole", row)):
             if not face["missing"]:
                 self.weight.addItem(face["weight"], face)
-                if face["sha256"] == row["digest"]:
+                if any(v["sha256"] == row["digest"] for v in face["versions"]):
                     self.weight.setCurrentIndex(self.weight.count() - 1)
         top.addWidget(self.weight, 1)
+        self.versions = ComboBox()
+        self.versions.setAccessibleName("גרסה להתנסות")
+        self.versions.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        top.addWidget(self.versions, 2)
         top.addWidget(QLabel("גודל"))
         self.size = QSpinBox()
         self.size.setRange(8, 160)
@@ -682,13 +816,20 @@ class TryDialog(QDialog):
         layout.addLayout(bar)
         self.failure = plain_label("לא ניתן לטעון את המשקל שנבחר. נסו משקל אחר או סרקו מחדש.", "muted")
         layout.insertWidget(2, self.failure)
-        self.weight.currentIndexChanged.connect(self.refresh)
+        self.weight.currentIndexChanged.connect(self.choose_style)
+        self.versions.currentIndexChanged.connect(self.refresh)
         self.size.valueChanged.connect(self.refresh)
-        self.refresh()
+        self.choose_style(digest=row["digest"])
         self.text.setFocus()
 
+    def choose_style(self, *args, digest=None):
+        style = self.weight.currentData()
+        if style:
+            populate_versions(self.versions, style, digest or style["sha256"])
+        self.refresh()
+
     def refresh(self):
-        face = self.weight.currentData()
+        face = self.versions.currentData()
         font = self.owner.fonts.get(face, self.size.value()) if face else None
         self.failure.setVisible(not font)
         self.text.setVisible(bool(font))
@@ -698,70 +839,82 @@ class TryDialog(QDialog):
 
 
 class WeightDelegate(QStyledItemDelegate):
-    """Render only visible styles, even for large collections."""
+    """A single row per style, with installation status independent of preview selection."""
 
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
 
     def sizeHint(self, option, index):
-        return QSize(490, 82)
+        return QSize(490, 92)
 
     def paint(self, p, o, index):
         face = index.data(FontListModel.FamilyRole)
         c = self.owner.colors
         box = o.rect
         p.save()
-        p.setClipRect(box)
-        p.fillRect(box, QColor(c["tint"] if o.state & QStyle.State_Selected else c["card"]))
-        p.fillRect(box.left() + 14, box.bottom(), box.width() - 28, 1, QColor(c["line"]))
-        head = box.adjusted(16, 7, -16, -51)
-        font = QFont(self.owner.font())
-        font.setPixelSize(14)
-        font.setWeight(QFont.DemiBold)
-        p.setFont(font)
-        p.setPen(QColor(c["ink"]))
-        p.drawText(
-            head,
-            Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute,
-            QFontMetrics(font).elidedText(face["weight"], Qt.ElideRight, head.width() - 150),
-        )
-        status, color = (
-            ("מותקן", "success")
-            if face["installed"]
-            else ("חסר קובץ", "warn")
-            if face["missing"]
-            else ("זמין להתקנה", "accent")
-        )
-        p.setPen(QColor(c[color]))
-        p.drawText(head, Qt.AlignVCenter | Qt.AlignLeft | Qt.AlignAbsolute, status)
-        if not preview_sample(self.owner, p, box.adjusted(16, 30, -16, -5), face, 22):
-            p.setPen(QColor(c["warn"]))
-            p.drawText(box.adjusted(16, 30, -16, -5), Qt.AlignCenter, "התצוגה אינה זמינה")
-        p.restore()
+        try:
+            p.setClipRect(box)
+            selected = bool(o.state & QStyle.State_Selected)
+            p.fillRect(box, QColor(c["tint"] if selected else c["card"]))
+            if selected:
+                p.fillRect(box.right() - 2, box.top(), 3, box.height(), QColor(c["accent"]))
+            p.fillRect(box.left() + 14, box.bottom(), box.width() - 28, 1, QColor(c["line"]))
+            head = box.adjusted(16, 8, -16, -58)
+            font = QFont(self.owner.font())
+            font.setPixelSize(14)
+            font.setWeight(QFont.DemiBold)
+            p.setFont(font)
+            p.setPen(QColor(c["ink"]))
+            p.drawText(
+                head,
+                Qt.AlignVCenter | Qt.AlignRight | Qt.AlignAbsolute,
+                QFontMetrics(font).elidedText(face["weight"], Qt.ElideRight, int(head.width() * 0.4)),
+            )
+            p.setPen(
+                QColor(c["success"] if face["installed"] else c["warn"] if face["missing"] else c["sub"])
+            )
+            p.drawText(
+                head,
+                Qt.AlignVCenter | Qt.AlignLeft | Qt.AlignAbsolute,
+                QFontMetrics(font).elidedText(version_status(face), Qt.ElideRight, int(head.width() * 0.58)),
+            )
+            sample = face.get("shown", face)
+            line = box.adjusted(16, 34, -16, -8)
+            if not preview_sample(self.owner, p, line, sample, 22):
+                p.setPen(QColor(c["warn"]))
+                p.drawText(line, Qt.AlignCenter, "התצוגה אינה זמינה")
+        finally:
+            p.restore()
 
 
 class WeightsDialog(QDialog):
     def __init__(self, owner, row):
         super().__init__(owner)
         self.owner = owner
-        group = row.get("whole", row)
-        self.group = group
+        self.group = group = row.get("whole", row)
+        self.update_pair = None
+        self.choices = {}
         self.setWindowTitle(f"משקלים וסגנונות — {group['family']} ({group['installed']}/{group['count']})")
-        self.resize(min(760, owner.width() - 60), min(680, owner.height() - 45, 225 + 82 * group["count"]))
+        self.resize(min(808, owner.width() - 50), min(720, owner.height() - 36, 320 + 92 * group["count"]))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(9)
+        header = QHBoxLayout()
         title = plain_label(group["family"], "title")
         title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignVCenter)
-        layout.addWidget(title)
-        note = f"{group['installed']} מתוך {group['count']} סגנונות מותקנים"
+        header.addWidget(title, 1)
+        header.addWidget(
+            plain_label(f"{group['installed']} מתוך {group['count']} סגנונות מותקנים", "heading")
+        )
+        layout.addLayout(header)
+        note = "בחרו סגנון כדי לראות את הגרסאות שלו."
         if group is not row and group["count"] != len(row["faces"]):
-            note += "  ·  כולל משקלים מתיקיות אחרות בספרייה"
-        layout.addWidget(plain_label(note, "heading"))
+            note += "  הרשימה כוללת גם סגנונות מתיקיות אחרות בספרייה."
+        layout.addWidget(plain_label(note, "muted"))
         self.model = FontListModel()
-        self.model.replace(sorted_faces(group))
+        self.model.replace([dict(f) for f in sorted_faces(group)])
         self.list = QListView()
         self.list.setAccessibleName("משקלים וסגנונות")
         self.list.setObjectName("weights")
@@ -771,46 +924,137 @@ class WeightsDialog(QDialog):
         self.list.setVerticalScrollMode(QListView.ScrollPerPixel)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout.addWidget(self.list, 1)
-        self.location = plain_label("", "muted")
+        panel = QFrame()
+        panel.setObjectName("panel")
+        controls = QVBoxLayout(panel)
+        controls.setContentsMargins(12, 10, 12, 10)
+        controls.setSpacing(6)
+        top = QHBoxLayout()
+        self.which = plain_label("", "heading")
+        self.which.setMaximumWidth(190)
+        top.addWidget(self.which)
+        self.versions = ComboBox()
+        self.versions.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.versions.setAccessibleName("בחירת גרסה לסגנון")
+        top.addWidget(self.versions, 1)
+        self.try_btn = button("התנסות", self.try_weight)
+        top.addWidget(self.try_btn)
+        controls.addLayout(top)
+        self.version_note = plain_label("", "muted")
+        self.version_note.setWordWrap(True)
+        controls.addWidget(self.version_note)
+        self.location = plain_label("", "small")
         self.location.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.location.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.location.setLayoutDirection(Qt.LeftToRight)
-        layout.addWidget(self.location)
+        controls.addWidget(self.location)
+        layout.addWidget(panel)
         bar = QHBoxLayout()
-        self.try_btn = button("התנסות במשקל", self.try_weight)
-        bar.addWidget(self.try_btn)
-        bar.addStretch()
+        self.note = plain_label("", "muted")
+        self.note.setWordWrap(True)
+        bar.addWidget(self.note, 1)
         self.dismiss = button("סגירה", self.reject, "quiet")
         bar.addWidget(self.dismiss)
         self.install = button(f"התקנה למשתמש הנוכחי ({group['installable']})", self.accept, "primary")
         bar.addWidget(self.install)
-        self.install.setVisible(bool(group["installable"]) and not owner.preview_dir and os.name == "nt")
+        self.can_change = not owner.preview_dir and os.name == "nt"
+        self.install.setVisible(bool(group["installable"]) and self.can_change)
         self.install.setEnabled(not owner.busy)
-        if owner.preview_dir:
-            layout.addWidget(plain_label("כדי להתקין את המשקלים יש לייבא את הגופנים לספרייה.", "muted"))
-        elif group["installable"]:
-            note = "רק משקלים זמינים שטרם הותקנו יתווספו ל־Windows."
-            if owner.busy:
-                note = "אפשר להתקין משקלים בסיום הסריקה."
-            layout.addWidget(plain_label(note, "muted"))
+        self.upgrade = button("עדכון", self.accept_update, "primary")
+        bar.addWidget(self.upgrade)
         layout.addLayout(bar)
+        if owner.preview_dir:
+            self.note.setText("להתקנה יש לייבא את התיקייה לספרייה.")
+        elif owner.busy:
+            self.note.setText("אפשר להתקין בסיום הסריקה.")
+        elif group["installable"]:
+            self.note.setText("יותקנו רק סגנונות חסרים, בגרסה שבחרתם לכל סגנון.")
+        self.versions.currentIndexChanged.connect(self.select_version)
         self.list.selectionModel().currentChanged.connect(self.update_face)
-        current = next((i for i, face in enumerate(self.model.items) if face["sha256"] == row["digest"]), 0)
+        current = next(
+            (
+                i
+                for i, f in enumerate(self.model.items)
+                if any(v["sha256"] == row["digest"] for v in f["versions"])
+            ),
+            0,
+        )
+        # The initial preview may come from a folder or a version search. Installing an
+        # absent style still defaults to its latest file unless explicitly selected.
+        if self.model.items[current]["installed"] or owner.preview_dir:
+            self.choices[current] = {"sha256": row["digest"]}
         self.list.setCurrentIndex(self.model.index(current))
         self.list.doubleClicked.connect(self.try_weight)
         self.dismiss.setFocus()
 
     def update_face(self, index):
         face = index.data(FontListModel.FamilyRole)
-        if face:
-            self.location.setText(
-                QFontMetrics(self.location.font()).elidedText(face["path"], Qt.ElideMiddle, self.width() - 55)
-            )
-            self.location.setToolTip(face["path"])
-            self.try_btn.setEnabled(not face["missing"])
+        if not face:
+            return
+        self.which.setText(QFontMetrics(self.which.font()).elidedText(face["subfamily"], Qt.ElideRight, 180))
+        self.which.setToolTip(face["weight"])
+        preferred = self.choices.get(index.row(), face)
+        populate_versions(self.versions, face, preferred["sha256"])
+        self.select_version()
+
+    def select_version(self):
+        file = self.versions.currentData()
+        index = self.list.currentIndex()
+        style = index.data(FontListModel.FamilyRole)
+        if not file or not style:
+            return
+        self.choices[index.row()] = file
+        self.model.items[index.row()]["shown"] = file
+        self.list.viewport().update(self.list.visualRect(index))
+        self.try_btn.setEnabled(not file["missing"])
+        self.location.setText(
+            QFontMetrics(self.location.font()).elidedText(file["path"], Qt.ElideMiddle, self.width() - 80)
+        )
+        self.location.setToolTip(file["path"])
+        active = style["active"]
+        newer = style["update"]
+        can_update = bool(newer and len(active) == 1 and active[0].get("managed") and self.can_change)
+        self.upgrade.setVisible(can_update)
+        self.upgrade.setEnabled(not self.owner.busy)
+        if can_update:
+            self.upgrade.setText(f"עדכון ל־{version_name(newer)}")
+            self.upgrade.setToolTip("עדכון הסגנון הנבחר בלבד. קובצי הגרסאות הקודמות יישמרו.")
+        if style["missing"]:
+            note = "קובץ התצוגה חסר. אפשר לייבא אותו מחדש."
+        elif active:
+            note = version_status(style).split("   ·   ")[0]
+            if not file["installed"]:
+                note += f"   ·   בתצוגה בלבד {version_name(file)}"
+            if newer and not self.owner.preview_dir:
+                if can_update:
+                    note += ". העדכון חל רק על הסגנון הנבחר."
+                elif len(active) > 1:
+                    note += ". מותקנות כמה גרסאות. בדקו את ההתקנות ב־Windows."
+                else:
+                    note += ". עדכון הגופן נעשה דרך Windows או היישום שהתקין אותו."
+        elif self.owner.preview_dir:
+            note = "הסגנון אינו מותקן. אפשר לצפות בגרסאות לפני הייבוא."
+        else:
+            note = f"הסגנון אינו מותקן. הגרסה שנבחרה להתקנה היא {version_name(file)}."
+        self.version_note.setText(note)
+
+    def accept_update(self):
+        style = self.list.currentIndex().data(FontListModel.FamilyRole)
+        if self.upgrade.isVisible() and self.upgrade.isEnabled() and style["update"]:
+            self.update_pair = (style["active"][0], style["update"])
+            self.accept()
+
+    def installation_files(self):
+        if self.update_pair:
+            return [self.update_pair[1]]
+        return [
+            self.choices.get(i, f["latest_file"])
+            for i, f in enumerate(self.model.items)
+            if not f["installed"] and not f["missing"]
+        ]
 
     def try_weight(self):
-        face = self.list.currentIndex().data(FontListModel.FamilyRole)
+        face = self.versions.currentData()
         if face and not face["missing"]:
             dialog = TryDialog(
                 self.owner, dict(self.group, digest=face["sha256"], languages=face["languages"])
@@ -849,7 +1093,16 @@ class CompareDialog(QDialog):
             card = QFrame()
             card.setObjectName("panel")
             stack = QVBoxLayout(card)
-            stack.addWidget(plain_label(row["family"] + "   ·   " + row["preview_subfamily"], "heading"))
+            stack.addWidget(
+                plain_label(
+                    row["family"]
+                    + "   ·   "
+                    + row["preview_subfamily"]
+                    + "   ·   גרסה "
+                    + (row["preview_version"] or "לא ידועה"),
+                    "heading",
+                )
+            )
             sample = plain_label("")
             sample.setStyleSheet(f"color:{owner.preview_color()};")
             sample.setWordWrap(True)
@@ -918,7 +1171,7 @@ DARK = dict(
 class FontStudio(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(QIcon(str(Path(getattr(sys, "_MEIPASS", ROOT)) / "assets" / "fontstudio.ico")))
         self.resize(1180, 820)
         self.setMinimumSize(850, 570)
@@ -970,8 +1223,8 @@ class FontStudio(QMainWindow):
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(222)
         side = QVBoxLayout(self.sidebar)
-        side.setContentsMargins(14, 14, 14, 9)
-        side.setSpacing(3)
+        side.setContentsMargins(14, 10, 14, 6)
+        side.setSpacing(2)
         brand = QHBoxLayout()
         logo = QLabel()
         logo.setPixmap(self.windowIcon().pixmap(38, 38))
@@ -984,7 +1237,7 @@ class FontStudio(QMainWindow):
         name.addWidget(self.summary)
         brand.addLayout(name, 1)
         side.addLayout(brand)
-        side.addSpacing(14)
+        side.addSpacing(8)
         self.scan_btn = button(
             "פתיחת תיקייה", self.choose_folder, "primary", "תצוגה או ייבוא כולל תיקיות משנה · Ctrl+Shift+O"
         )
@@ -1022,10 +1275,11 @@ class FontStudio(QMainWindow):
                 ("partial", "מותקנים חלקית", "partial"),
                 ("available", "זמינים להתקנה", "down"),
                 ("missing", "קבצים חסרים", "alert"),
+                ("updates", "גרסה חדשה", "refresh"),
             ]
         ):
             if i in (0, 1):
-                side.addSpacing(8)
+                side.addSpacing(5)
                 side.addWidget(plain_label("הספרייה שלי" if i == 0 else "מצב התקנה", "category"))
             self.status.addItem(label, code)
             item = button(label, lambda checked=False, index=i: self.category(index), "nav")
@@ -1088,7 +1342,7 @@ class FontStudio(QMainWindow):
         tools.setSpacing(10)
         filters = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("חיפוש שם, סגנון או משקל…  Ctrl+F")
+        self.search.setPlaceholderText("חיפוש שם, סגנון, משקל או גרסה…  Ctrl+F")
         self.search.setAccessibleName("חיפוש גופנים")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(lambda: self.search_timer.start())
@@ -1220,6 +1474,7 @@ class FontStudio(QMainWindow):
             sum(0 < r["installed"] < r["count"] for r in visible),
             sum(bool(r["installable"]) for r in visible),
             sum(bool(r["missing"]) for r in visible),
+            sum(bool(r["updates"]) for r in visible),
         )
         for i, (btn, total) in enumerate(zip(self.categories, totals)):
             btn.setChecked(i == index and (i > 0 or not saved))
@@ -1427,19 +1682,18 @@ class FontStudio(QMainWindow):
             return
         visible = self.catalog
         if self.scope:
-            visible = (
-                self.preview_catalog
-                if self.preview_dir
-                else folder_catalog(self.catalog, self.scope["matched"])
-            )
-        if self.scope and not self.preview_dir:
+            catalog = self.preview_catalog if self.preview_dir else self.catalog
+            visible = folder_catalog(catalog, self.scope["matched"])
             # Match searches and previews within the folder, but keep the installation
             # counters, filters and actions consistent with the complete family.
-            by_name = {r["family"].casefold(): r for r in self.catalog}
+            by_name = {r["family"].casefold(): r for r in catalog}
             for row in visible:
                 group = by_name[row["family"].casefold()]
                 row["whole"] = group
-                for key in ("count", "installed", "installable", "missing"):
+                multiples = {v["sha256"] for f in group["faces"] if f["multi"] for v in f["versions"]}
+                for face in row["faces"]:
+                    face["multi"] = face["sha256"] in multiples
+                for key in ("count", "installed", "installable", "missing", "updates"):
                     row[key] = group[key]
         rows = filter_catalog(
             visible,
@@ -1568,14 +1822,16 @@ class FontStudio(QMainWindow):
         menu = QMenu(self)
         test = menu.addAction("התנסות בגופן")
         favorite = menu.addAction("הסרה מהמועדפים" if row["favorite"] else "הוספה למועדפים")
-        install = menu.addAction("התקנת המשקלים הזמינים…")
+        install = menu.addAction("גרסאות והתקנה…")
         install.setEnabled(
-            bool(row.get("whole", row)["installable"]) and not self.busy and not self.preview_dir
+            (bool(row.get("whole", row)["installable"]) or bool(row["updates"]))
+            and not self.busy
+            and not self.preview_dir
         )
         favorite.setEnabled(not self.preview_dir)
         menu.addSeparator()
         copy = menu.addAction("העתקת שם המשפחה")
-        face = next(f for f in row["faces"] if f["sha256"] == row["digest"])
+        face = next(f for f in files_in(row) if f["sha256"] == row["digest"])
         source = face["source_path"]
         folder = menu.addAction("פתיחת תיקיית הגופן")
         folder.setEnabled(bool(row["path"]))
@@ -1824,18 +2080,18 @@ class FontStudio(QMainWindow):
                     return result, []
                 if os.name == "nt" and not reconcile and not result["cancelled"]:
                     # A folder can open before the first automatic system scan has run.
-                    target.refresh_installations(cancel)
+                    target.refresh_installations(cancel, cache_db=db)
                     if cancel.is_set():
                         result["cancelled"] = True
                         if preview or stop.is_set():
                             return result, []
                 catalog = target.catalog(stop)
                 if preview and os.name != "nt":
-                    installed = {f["sha256"] for group in known for f in group["faces"] if f["installed"]}
+                    installed = {f["sha256"] for group in known for f in files_in(group) if f["installed"]}
                     for group in catalog:
-                        for f in group["faces"]:
+                        for f in files_in(group):
                             f["installed"] = int(f["sha256"] in installed)
-                    catalog = folder_catalog(catalog, result["matched"])
+
                 return result, catalog
             except ScanCancelled:
                 return dict(cancelled=True, workspace=workspace, automatic=automatic), []
@@ -1875,7 +2131,7 @@ class FontStudio(QMainWindow):
             family = by_name.get(name)
             match = (
                 next(
-                    (f for f in family["faces"] if f["sha256"] == selected["digest"] and not f["missing"]),
+                    (f for f in files_in(family) if f["sha256"] == selected["digest"] and not f["missing"]),
                     None,
                 )
                 if family
@@ -1923,7 +2179,7 @@ class FontStudio(QMainWindow):
         self.scope_label.setToolTip("\n".join(map(str, roots)))
         self.scope_import.setVisible(bool(self.preview_dir and result["matched"]))
         self.scope_bar.show()
-        self.setWindowTitle(f"{APP_NAME} — {label} ({len(result['matched'])})")
+        self.setWindowTitle(f"{APP_TITLE} — {label} ({result['found']} קובצי גופן) · {mode}")
         self.rescan_btn.setText("רענון התיקייה")
         with QSignalBlocker(self.search), QSignalBlocker(self.language), QSignalBlocker(self.status):
             self.search.clear()
@@ -1942,7 +2198,7 @@ class FontStudio(QMainWindow):
         self.fonts.clear()
         self.release_preview()
         self.scope = None
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(APP_TITLE)
         self.scope_bar.hide()
         self.rescan_btn.setText("סריקה מחדש")
         self.favorites.setEnabled(True)
@@ -2007,7 +2263,8 @@ class FontStudio(QMainWindow):
         self.last_errors = result["errors"]
         self.details_btn.setVisible(bool(self.last_errors))
         if result.get("workspace"):
-            text = f"נמצאו {result['found']:,} קבצים  ·  {len(result['matched']):,} גופנים בתצוגה  ·  דולגו {result['skipped']:,}"
+            styles = sum(r["count"] for r in catalog)
+            text = f"נמצאו {result['found']:,} קבצים  ·  {styles:,} סגנונות בתצוגה  ·  דולגו {result['skipped']:,}"
         else:
             text = (
                 f"נסרקו {result['found']:,} קבצים  ·  נוספו {result['imported']:,}  ·  קיימים {result['duplicates']:,}"
@@ -2044,10 +2301,11 @@ class FontStudio(QMainWindow):
         dialog = WeightsDialog(self, row)
         group = dialog.group
         accepted = dialog.exec() == QDialog.Accepted
+        faces = dialog.installation_files() if accepted else []
+        update = dialog.update_pair
         dialog.deleteLater()
         if not accepted or self.preview_dir or self.busy or self.closing or os.name != "nt":
             return
-        faces = [f for f in sorted_faces(group) if not f["installed"] and not f["missing"]]
         if not faces:
             return
         self.activity = "install"
@@ -2065,19 +2323,23 @@ class FontStudio(QMainWindow):
                     break
                 progress(i - 1, len(faces), f"מתקין {i} מתוך {len(faces)}  ·  {face['weight']}")
                 try:
-                    install_windows_font(face)
-                    db.mark_installed(face["sha256"])
+                    if update:
+                        update_windows_font(*update)
+                        db.mark_installed(face["sha256"], previous=update[0]["sha256"])
+                    else:
+                        install_windows_font(face)
+                        db.mark_installed(face["sha256"])
                     count += 1
                 except (OSError, ValueError) as exc:
                     errors.append(f"{face['weight']} · {exc}")
             if count and not stop.is_set():
                 notify_font_change()
-            return count, errors, db.catalog(stop), group["family"]
+            return count, errors, db.catalog(stop), group["family"], update
 
         self.start_worker(work, self.install_done)
 
     def install_done(self, result):
-        count, errors, catalog, name = result
+        count, errors, catalog, name, update = result
         self.set_busy(False)
         if self.closing:
             self.close()
@@ -2085,10 +2347,14 @@ class FontStudio(QMainWindow):
         self.load_catalog(catalog)
         family = next(r for r in catalog if r["family"] == name)
         text = f"{name}  ·  נוספו {count}  ·  מותקנים {family['installed']} מתוך {family['count']} משקלים"
+        if update and count:
+            text = f"{name}  ·  {update[1]['subfamily']} עודכן לגרסה {version_name(update[1])}. ייתכן שיש לפתוח יישומים מחדש."
+        elif update:
+            text = f"{name}  ·  עדכון הגרסה נכשל"
         self.statusBar().showMessage(text)
         if errors:
             message = QMessageBox(self)
-            message.setWindowTitle("לא כל המשקלים הותקנו")
+            message.setWindowTitle("עדכון הגרסה נכשל" if update else "לא כל המשקלים הותקנו")
             message.setIcon(QMessageBox.Warning)
             message.setTextFormat(Qt.PlainText)
             message.setText(text)

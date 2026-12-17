@@ -3,6 +3,7 @@
 
 Packaging-only configuration: font_studio.py and runtime behavior are unchanged.
 """
+import os
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -11,11 +12,19 @@ block_cipher = None
 # Resolve all build inputs relative to this spec file, not the process working directory.
 project_root = Path(SPECPATH).resolve().parent
 
+data_files = [(str(project_root / "assets" / "fontstudio.ico"), "assets")]
+build_number = os.environ.get("GITHUB_RUN_NUMBER", "")
+if build_number.isdecimal():
+    stamp = project_root / "build" / "fontstudio-build.txt"
+    stamp.parent.mkdir(exist_ok=True)
+    stamp.write_text(build_number, encoding="ascii")
+    data_files.append((str(stamp), "assets"))
+
 a = Analysis(
     [str(project_root / "font_studio.py")],
     pathex=[str(project_root)],
     binaries=[],
-    datas=[(str(project_root / "assets" / "fontstudio.ico"), "assets")],
+    datas=data_files,
     hiddenimports=(
         collect_submodules("fontTools.ttLib")
         + collect_submodules("fontTools.cffLib")

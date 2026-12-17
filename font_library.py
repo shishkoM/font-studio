@@ -153,7 +153,37 @@ def is_within_directory(path: Path, directory: Path) -> bool:
         return False
 
 
-def _font_face_metadata(font, path: Path):
+def font_version(font):
+    """Preserve the manufacturer's digits (including trailing zeroes) from OpenType name ID 5."""
+    try:
+        value = " ".join((font["name"].getDebugName(5) or "").split())
+        match = re.search(r"(?:^|\b)(?:version\s*|v\.?\s*)?(\d{1,8}(?:\.\d{1,8}){1,5})\b", value, re.I)
+        if match:
+            return match[1]
+        if value and any(ch.isdigit() for ch in value) and set(value) - {" ", "."}:
+            return re.sub(r"^version\s+", "", value, flags=re.I)[:80]
+    except (KeyError, ValueError, UnicodeError):
+        pass
+    try:
+        revision = float(font["head"].fontRevision)
+        if revision > 0:
+            return str(round(revision, 4))
+    except (KeyError, ValueError, AttributeError):
+        pass
+    return ""
+
+
+def version_key(value):
+    """Compare dotted version components numerically, ignoring trailing zero components."""
+    if not value or not re.fullmatch(r"\d{1,8}(?:\.\d{1,8}){0,5}", value):
+        return ()
+    parts = list(map(int, value.split(".")))
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return tuple(parts)
+
+
+def _font_face_metadata(font, path: Path, *, languages=True):
     """Read one face from a standalone font or a TrueType/OpenType collection."""
     names = font["name"]
 
@@ -175,10 +205,16 @@ def _font_face_metadata(font, path: Path):
     except Exception:
         pass
     weight = subfamily if weight_class is None else f"{subfamily} ({weight_class})"
-    return family, subfamily, weight, font_languages(font)
+    # Keep equally weighted italic, narrow and variable designs distinct.
+    os2 = font.get("OS/2")
+    width = getattr(os2, "usWidthClass", 5)
+    slant = getattr(os2, "fsSelection", 0) & 0x201
+    axes = sorted(a.axisTag for a in font["fvar"].axes) if "fvar" in font else []
+    variant = f"{width}/{slant}/" + ",".join(axes)
+    return family, subfamily, weight, font_languages(font) if languages else [], font_version(font), variant
 
 
-def font_metadata(path: Path, cancel=None):
+def font_metadata(path: Path, cancel=None, *, languages=True):
     """Own the stream even when a malformed file causes the fontTools constructor to fail."""
     from fontTools.ttLib import TTCollection, TTFont
 
@@ -190,10 +226,10 @@ def font_metadata(path: Path, cancel=None):
                 metadata = []
                 for index, font in enumerate(collection.fonts):
                     checkpoint(cancel)
-                    metadata.append((*_font_face_metadata(font, path), index))
+                    metadata.append((*_font_face_metadata(font, path, languages=languages), index))
                 return metadata
         with TTFont(stream, lazy=True, recalcBBoxes=False, recalcTimestamp=False) as font:
-            return [(*_font_face_metadata(font, path), 0)]
+            return [(*_font_face_metadata(font, path, languages=languages), 0)]
 
 
 def extract_collection_faces(
@@ -226,7 +262,9 @@ def extract_collection_faces(
         try:
             if len(collection.fonts) != len(faces):
                 raise ValueError("מספר פני הגופן השתנה בין שלבי הקריאה")
-            for index, (family, subfamily, weight, languages, face_index) in enumerate(faces):
+            for index, (family, subfamily, weight, languages, version, variant, face_index) in enumerate(
+                faces
+            ):
                 checkpoint(cancel)
                 if face_index != index:
                     raise ValueError("אינדקס פני גופן לא תואם")
@@ -252,7 +290,17 @@ def extract_collection_faces(
                     finally:
                         temp.unlink(missing_ok=True)
                 results.append(
-                    (family, subfamily, weight, languages, face_index, dest, file_hash(dest, cancel))
+                    (
+                        family,
+                        subfamily,
+                        weight,
+                        languages,
+                        version,
+                        variant,
+                        face_index,
+                        dest,
+                        file_hash(dest, cancel),
+                    )
                 )
 
             # Never associate extracted faces with a source that changed mid-extraction.
@@ -289,6 +337,9 @@ class Database:
             columns = {r[1] for r in self.conn.execute("PRAGMA table_info(fonts)")}
             if "languages" not in columns:
                 self.conn.execute("ALTER TABLE fonts ADD COLUMN languages TEXT NOT NULL DEFAULT '[]'")
+            for field in ("version", "variant"):
+                if field not in columns:
+                    self.conn.execute(f"ALTER TABLE fonts ADD COLUMN {field} TEXT")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fonts_family ON fonts(family COLLATE NOCASE)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fonts_sha ON fonts(sha256)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_fonts_fav ON fonts(favorite)")
@@ -298,20 +349,56 @@ class Database:
             self.conn.execute("""CREATE TABLE IF NOT EXISTS system_fingerprints (
                 path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, created INTEGER, digest TEXT)""")
 
-    def refresh_installations(self, stop):
-        """Recheck registered files on startup without parsing or importing the system library."""
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS system_styles (
+                path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, created INTEGER, styles TEXT)""")
+
+    def fill_versions(self, stop=None):
+        """Read old catalogs once, in batches on the worker, without changing their font files."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT path,sha256 FROM fonts WHERE variant IS NULL AND missing=0"
+            ).fetchall()
+        for i in range(0, len(rows), 64):
+            changes = []
+            for path, digest in rows[i : i + 64]:
+                if stop and stop.is_set():
+                    return
+                try:
+                    source = Path(path)
+                    if not source.is_file() or file_hash(source, stop) != digest:
+                        continue
+                    _, _, _, _, version, variant, _ = font_metadata(source, stop, languages=False)[0]
+                    changes.append((version, variant, digest))
+                except ScanCancelled:
+                    return
+                except Exception:
+                    # An unreadable legacy file must not prevent opening the rest of the library.
+                    continue
+            with self.lock, self.conn:
+                self.conn.executemany("UPDATE fonts SET version=?, variant=? WHERE sha256=?", changes)
+
+    def refresh_installations(self, stop, *, cache_db=None):
+        """Match installed versions by their actual hash, including other builds of a known style."""
+        self.fill_versions(stop)
+        cache_db = cache_db or self
         with self.lock:
             known = dict(self.conn.execute("SELECT sha256, installed FROM fonts"))
             if not known:
                 return
-            sizes = {r[0] for r in self.conn.execute("SELECT DISTINCT size FROM fonts")}
-            cache = {row[0]: tuple(row[1:]) for row in self.conn.execute("SELECT * FROM system_fingerprints")}
+            wanted = {
+                style_identity(*r) for r in self.conn.execute("SELECT family,weight,variant FROM fonts")
+            }
             manifests = dict(self.conn.execute("SELECT source_digest, manifest FROM collection_cache"))
+        with cache_db.lock:
+            styles = {row[0]: tuple(row[1:]) for row in cache_db.conn.execute("SELECT * FROM system_styles")}
+            cache = {
+                row[0]: tuple(row[1:]) for row in cache_db.conn.execute("SELECT * FROM system_fingerprints")
+            }
         folders, registered, complete = windows_installed_font_locations(stop, check_files=False)
         # Windows DirEntry already has the size and timestamps. Do not open every registered
         # path twice, especially when there are thousands of fonts in the system directory.
         remaining = set(registered)
-        found, changes = set(), []
+        found, changes, style_changes = set(), [], []
 
         def candidates():
             nonlocal complete
@@ -345,26 +432,64 @@ class Database:
             for path, info in candidates():
                 try:
                     collection = path.suffix.lower() in {".ttc", ".otc"}
-                    if info.st_size not in sizes and not (collection and manifests):
-                        continue
                     stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                     old = cache.get(str(path))
-                    if old and old[:3] == stamp:
-                        digest = old[3]
+                    digest = old[3] if old and old[:3] == stamp else None
+                    if digest in known:
+                        found.add(digest)
+                        continue
+                    if collection and digest in manifests:
+                        found.update(d for _, d in json.loads(manifests[digest]))
+                        continue
+                    # Sizes differ between versions. Cache just the names/style identities
+                    # of unrelated Windows fonts, and only parse matching fonts in full.
+                    cached = styles.get(str(path))
+                    if cached and cached[:3] == stamp:
+                        keys = json.loads(cached[3])
                     else:
+                        try:
+                            keys = [
+                                style_identity(meta[0], meta[2], meta[5])
+                                for meta in font_metadata(path, stop, languages=False)
+                            ]
+                        except ScanCancelled:
+                            raise
+                        except OSError:
+                            raise
+                        except Exception:
+                            # An unrelated malformed system font is not a candidate.
+                            continue
+                        style_changes.append((str(path), *stamp, json.dumps(keys)))
+                    if not any(tuple(key) in wanted for key in keys):
+                        continue
+                    if not digest:
                         digest = file_hash(path, stop)
                         changes.append((str(path), *stamp, digest))
-                    if collection:
-                        found.update(d for _, d in json.loads(manifests.get(digest, "[]")))
-                    else:
+                    if digest in known:
                         found.add(digest)
+                    elif collection and digest in manifests:
+                        found.update(d for _, d in json.loads(manifests[digest]))
+                    else:
+                        try:
+                            records = read_source(self, path, True, digest, stop)
+                        except ScanCancelled:
+                            raise
+                        except Exception:
+                            complete = False
+                            continue
+                        matching = [r for r in records if style_identity(r[0], r[2], r[5]) in wanted]
+                        if matching:
+                            self.store(matching, path, True)
+                            found.update(r[-1] for r in matching)
                 except (OSError, TypeError, ValueError):
                     complete = False
             checkpoint(stop)
         except ScanCancelled:
             return
+        with cache_db.lock, cache_db.conn:
+            cache_db.conn.executemany("INSERT OR REPLACE INTO system_fingerprints VALUES(?,?,?,?,?)", changes)
+            cache_db.conn.executemany("INSERT OR REPLACE INTO system_styles VALUES(?,?,?,?,?)", style_changes)
         with self.lock, self.conn:
-            self.conn.executemany("INSERT OR REPLACE INTO system_fingerprints VALUES(?,?,?,?,?)", changes)
             self.conn.executemany(
                 "UPDATE fonts SET installed=? WHERE sha256=?",
                 [
@@ -402,10 +527,11 @@ class Database:
 
     def catalog(self, stop=None):
         """Build a snapshot off the UI thread. Searches do not touch SQLite or disk."""
+        self.fill_versions(stop)
         with self.lock:
             cursor = self.conn.execute("""
                 SELECT family, subfamily, weight, languages, path, source_path, installed, missing,
-                       favorite, added_at, sha256 FROM fonts
+                       favorite, added_at, sha256, version, variant FROM fonts
                 ORDER BY family COLLATE NOCASE,
                     CASE lower(subfamily) WHEN 'regular' THEN 0 WHEN 'normal' THEN 1
                     WHEN 'book' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
@@ -417,11 +543,16 @@ class Database:
                     return []
                 records.extend(batch)
         families = {}
+        registrations = user_registrations()
         for record in records:
             if stop is not None and stop.is_set():
                 return []
             face = dict(record)
-            face["search"] = (face["family"] + " " + face["weight"] + " " + face["subfamily"]).casefold()
+            face["managed"] = owned_registration(face, registrations) if face["installed"] else None
+            face["version"] = face["version"] or ""
+            face["search"] = " ".join(
+                [face["family"], face["weight"], face["subfamily"], face["version"]]
+            ).casefold()
             families.setdefault(face["family"].casefold(), []).append(face)
         return group_families(families.values(), stop)
 
@@ -457,7 +588,12 @@ class Database:
                 checkpoint(cancel)
                 dest = (self.preview_dir or DATA_DIR) / "ExtractedFonts" / source_digest / Path(name).name
                 face = self.lookup(digest)
-                if not face or not dest.is_file() or file_hash(dest, cancel) != digest:
+                if (
+                    not face
+                    or face["variant"] is None
+                    or not dest.is_file()
+                    or file_hash(dest, cancel) != digest
+                ):
                     return []
                 result.append(
                     (
@@ -465,6 +601,8 @@ class Database:
                         face["subfamily"],
                         face["weight"],
                         json.loads(face["languages"]),
+                        face["version"],
+                        face["variant"],
                         index,
                         dest,
                         digest,
@@ -478,7 +616,7 @@ class Database:
         """Commit all faces of a file together. Prefer the portable copy on duplicates."""
         added = 0
         with self.lock, self.conn:
-            for family, subfamily, weight, languages, _, dest, digest in records:
+            for family, subfamily, weight, languages, version, variant, _, dest, digest in records:
                 old = self.lookup(digest)
                 if old:
                     replace = str(dest) != old["path"] and (
@@ -489,13 +627,14 @@ class Database:
                         or old["missing"]
                         or (installed and not old["installed"])
                         or old["languages"] == "[]"
+                        or old["variant"] is None
                     ):
                         path = str(dest) if replace else old["path"]
                         source = str(src) if replace else old["source_path"]
                         self.conn.execute(
                             """
                             UPDATE fonts SET path=?,source_path=?,size=?,missing=0,
-                                installed=MAX(installed,?),languages=? WHERE id=?
+                                installed=MAX(installed,?),languages=?,version=?,variant=? WHERE id=?
                             """,
                             (
                                 path,
@@ -503,14 +642,16 @@ class Database:
                                 dest.stat().st_size,
                                 int(installed),
                                 json.dumps(languages),
+                                version,
+                                variant,
                                 old["id"],
                             ),
                         )
                     continue
                 self.conn.execute(
                     """
-                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,sha256,added_at,languages,installed,favorite)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
+                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,sha256,added_at,languages,installed,version,variant,favorite)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
                 """,
                     (
                         family,
@@ -523,6 +664,8 @@ class Database:
                         time.time(),
                         json.dumps(languages),
                         int(installed),
+                        version,
+                        variant,
                         family,
                     ),
                 )
@@ -537,8 +680,10 @@ class Database:
                 )
         return added
 
-    def mark_installed(self, digest):
+    def mark_installed(self, digest, previous=None):
         with self.lock, self.conn:
+            if previous:
+                self.conn.execute("UPDATE fonts SET installed=0 WHERE sha256=?", (previous,))
             self.conn.execute("UPDATE fonts SET installed=1 WHERE sha256=?", (digest,))
 
     def reconcile(self, verified, installed, cancel):
@@ -576,38 +721,91 @@ class Database:
             self.conn.close()
 
 
+def style_identity(family, weight, variant):
+    return (family.casefold(), " ".join(weight.casefold().split()), variant or "5/0/")
+
+
+def style_entry(versions):
+    """One selectable style, retaining exact file-level installation and availability."""
+    versions = sorted(
+        versions, key=lambda v: (version_key(v["version"]), v["installed"], v["sha256"]), reverse=True
+    )
+    active = [v for v in versions if v["installed"]]
+    available = [v for v in versions if not v["missing"]]
+    latest = next(iter(available), None)
+    primary = next((v for v in active if not v["missing"]), latest or versions[0])
+    update = None
+    if latest and active and all(version_key(v["version"]) for v in active):
+        if version_key(latest["version"]) > version_key(active[0]["version"]):
+            update = latest
+    return dict(
+        primary,
+        versions=versions,
+        active=active,
+        installed=int(bool(active)),
+        missing=int(not available),
+        latest_file=latest,
+        update=update,
+        multi=len(versions) > 1,
+    )
+
+
 def group_families(groups, stop=None):
     catalog = []
-    for faces in groups:
+    for records in groups:
         if stop is not None and stop.is_set():
             return []
-        if not faces:
+        if not records:
             continue
+        buckets = {}
+        for file in records:
+            key = style_identity(file["family"], file["weight"], file["variant"])
+            buckets.setdefault(key, []).append(file)
+        faces = [style_entry(files) for files in buckets.values()]
         catalog.append(
             dict(
                 family=faces[0]["family"],
                 faces=faces,
                 count=len(faces),
-                installed=sum(face["installed"] for face in faces),
-                missing=sum(face["missing"] for face in faces),
+                installed=sum(f["installed"] for f in faces),
+                missing=sum(f["missing"] for f in faces),
                 installable=sum(not f["missing"] and not f["installed"] for f in faces),
-                favorite=any(f["favorite"] for f in faces),
-                latest=max(f["added_at"] for f in faces),
+                updates=sum(bool(f["update"]) for f in faces),
+                favorite=any(f["favorite"] for f in records),
+                latest=max(f["added_at"] for f in records),
             )
         )
     return catalog
 
 
+def files_in(group):
+    return (v for face in group["faces"] for v in face["versions"])
+
+
 def folder_catalog(catalog, matched):
-    """Restrict styles as well as families. Include duplicates already in the library."""
+    """Search files in the folder, even if an installed version elsewhere is normally preferred."""
     return group_families(
         [
-            dict(face, source_path=matched[face["sha256"]], favorite=group["favorite"])
-            for face in group["faces"]
-            if face["sha256"] in matched
+            dict(v, source_path=matched[v["sha256"]], favorite=group["favorite"])
+            for v in files_in(group)
+            if v["sha256"] in matched
         ]
         for group in catalog
     )
+
+
+def match_version(face, terms, language):
+    # Prefer the installed version for ordinary browsing, then search older builds too.
+    candidates = face["versions"]
+    if not terms and language == "all":
+        return face
+    ordered = sorted(candidates, key=lambda f: (f["missing"], not f["installed"]))
+    for file in ordered:
+        if language != "all" and f'"{language}"' not in file["languages"]:
+            continue
+        if all(term in file["search"] for term in terms):
+            return file
+    return None
 
 
 def filter_catalog(catalog, query="", favorites=False, language="all", status="all", sort="name"):
@@ -623,23 +821,26 @@ def filter_catalog(catalog, query="", favorites=False, language="all", status="a
             continue
         if status == "available" and not family["installable"]:
             continue
+        if status == "updates" and not family["updates"]:
+            continue
         if status == "missing" and not family["missing"]:
             continue
         match = None
         for face in family["faces"]:
-            if language != "all" and f'"{language}"' not in face["languages"]:
-                continue
-            if terms and not all(term in face["search"] for term in terms):
-                continue
-            match = face
-            if not face["missing"]:
-                break
+            candidate = match_version(face, terms, language)
+            if candidate:
+                match = candidate
+                multiple = face["multi"]
+                if not match["missing"]:
+                    break
         if match:
             result.append(
                 dict(
                     family,
                     path=None if match["missing"] else match["path"],
                     preview_subfamily=match["subfamily"],
+                    preview_version=match["version"],
+                    multi=multiple,
                     digest=match["sha256"],
                     languages=match["languages"],
                 )
@@ -693,11 +894,12 @@ def read_source(db, src, installed, digest, cancel=None):
             cache_root=db.preview_dir,
         )
     old = db.lookup(digest)
-    if old and old["languages"] != "[]":
+    if old and old["languages"] != "[]" and old["variant"] is not None:
         family, style, weight = old["family"], old["subfamily"], old["weight"]
         languages = json.loads(old["languages"])
+        version, variant = old["version"], old["variant"]
     else:
-        family, style, weight, languages, _ = font_metadata(src)[0]
+        family, style, weight, languages, version, variant, _ = font_metadata(src)[0]
     dest = src
     if not installed and db.preview_dir is None and not is_within_directory(src, LIBRARY_DIR):
         previous = Path(old["path"]) if old else None
@@ -710,7 +912,7 @@ def read_source(db, src, installed, digest, cancel=None):
             dest = previous
         else:
             dest = copy_verified(src, LIBRARY_DIR, f"{family} - {style}", digest, cancel=cancel)
-    return [(family, style, weight, languages, 0, dest, digest)]
+    return [(family, style, weight, languages, version, variant, 0, dest, digest)]
 
 
 def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installed=False):
@@ -814,6 +1016,85 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
     result["cancelled"] = cancel.is_set()
     result["system_complete"] = bool(system_ok and not result["cancelled"])
     return result
+
+
+def owned_registration(face, registrations):
+    """Recognize only this app's digest-named copies in the current user's Fonts folder."""
+    base = f"{face['family']} ({face['subfamily']})"
+    digest = face["sha256"]
+    for label in (base, f"{base} - {digest[:12]}"):
+        path = registrations.get(label)
+        if (
+            path
+            and path.suffix.lower() in {".ttf", ".otf"}
+            and any(path.stem == f"{safe_name(base)[:90]}-{digest[:length]}" for length in (12, 24, 64))
+        ):
+            return label
+    return None
+
+
+def user_registrations():
+    if os.name != "nt":
+        return {}
+    import winreg
+
+    target = Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Windows" / "Fonts"
+    result = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, FONT_KEY) as key:
+            for i in range(winreg.QueryInfoKey(key)[1]):
+                name, value, kind = winreg.EnumValue(key, i)
+                if kind == winreg.REG_SZ and value and Path(value).parent == target:
+                    result[name] = Path(value)
+    except OSError:
+        return {}
+    return result
+
+
+def update_windows_font(old, new):
+    """Switch a single managed registration. Keep the old font file for later use."""
+    import winreg
+    from ctypes import windll
+
+    same_style = style_identity(old["family"], old["weight"], old["variant"]) == style_identity(
+        new["family"], new["weight"], new["variant"]
+    )
+    if (
+        not same_style
+        or not version_key(old["version"])
+        or version_key(new["version"]) <= version_key(old["version"])
+    ):
+        raise ValueError("גרסת העדכון אינה תואמת לסגנון המותקן")
+    registrations = user_registrations()
+    label = owned_registration(old, registrations)
+    if not label or label != old.get("managed"):
+        raise ValueError("אפשר לעדכן רק גופן שהותקן למשתמש הנוכחי דרך Font Studio")
+    previous = registrations[label]
+    src = Path(new["path"])
+    if file_hash(previous) != old["sha256"] or file_hash(src) != new["sha256"]:
+        raise ValueError("הקובץ השתנה. יש לרענן את הספרייה.")
+    base = f"{old['family']} ({old['subfamily']})"
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, FONT_KEY, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+    ) as key:
+        dest = copy_verified(src, previous.parent, base, new["sha256"])
+        if winreg.QueryValueEx(key, label)[0] != str(previous):
+            raise ValueError("הרישום השתנה. יש לרענן את הספרייה.")
+        gdi = windll.gdi32
+        if not gdi.RemoveFontResourceW(str(previous)):
+            raise OSError("לא ניתן לשחרר את הגרסה המותקנת. סגרו יישומים שמשתמשים בגופן ונסו שוב.")
+        activated = False
+        try:
+            if not gdi.AddFontResourceW(str(dest)):
+                raise OSError("Windows לא הצליח להפעיל את הגרסה החדשה")
+            activated = True
+            winreg.SetValueEx(key, label, 0, winreg.REG_SZ, str(dest))
+        except OSError:
+            if activated:
+                gdi.RemoveFontResourceW(str(dest))
+            if not gdi.AddFontResourceW(str(previous)):
+                raise OSError("הרישום הישן נשמר. יש להיכנס מחדש ל־Windows כדי להפעיל אותו.")
+            raise
 
 
 def install_windows_font(face):

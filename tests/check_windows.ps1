@@ -58,9 +58,10 @@ try {
             Start-Sleep -Milliseconds 100
             $window.Refresh()
             if ($window.HasExited) { throw "Preview window exited" }
-        } until ($window.MainWindowTitle.EndsWith('(2)') -or [datetime]::UtcNow -gt $limit)
+        } until ($window.MainWindowTitle.EndsWith('קובצי גופן) · תצוגה ללא העתקה') -or [datetime]::UtcNow -gt $limit)
         Write-Host "PREVIEW title=$($window.MainWindowTitle)"
-        if (-not $window.MainWindowTitle.EndsWith('גופנים לבדיקה (2)')) { throw 'Missing preview faces' }
+        if ($env:GITHUB_RUN_NUMBER -and -not $window.MainWindowTitle.StartsWith("Font Studio · בנייה $env:GITHUB_RUN_NUMBER —")) { throw 'Incorrect EXE build number' }
+        if (-not $window.MainWindowTitle.EndsWith('גופנים לבדיקה (2 קובצי גופן) · תצוגה ללא העתקה')) { throw 'Missing preview faces' }
         if ((Get-ChildItem -LiteralPath $library -File).Count) { throw 'Preview copied files' }
         # Activate the focused import button using the keyboard in the actual Windows application.
         Add-Type -TypeDefinition @'

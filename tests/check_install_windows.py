@@ -31,7 +31,7 @@ def legacy_name(family, weight):
     return family if weight in (400, 700) else family + " " + STYLES[weight]
 
 
-def build_font(path, family, weight):
+def build_font(path, family, weight, version="1.0"):
     from fontTools.fontBuilder import FontBuilder
     from fontTools.pens.ttGlyphPen import TTGlyphPen
 
@@ -54,7 +54,7 @@ def build_font(path, family, weight):
             "fullName": family + " " + style,
             "psName": family + "-" + style,
             "uniqueFontIdentifier": family + "-" + style,
-            "version": "Version 1.0",
+            "version": "Version " + version,
             16: family,
             17: style,
         }
@@ -167,25 +167,43 @@ def counts(work, family):
         ).fetchone()
 
 
-def exercise(work, family, folder, expected, install):
+def regular_versions(work, family):
+    with sqlite3.connect(database(work)) as db:
+        return db.execute(
+            "SELECT version, installed FROM fonts WHERE family=? AND subfamily='Regular' ORDER BY version",
+            (family,),
+        ).fetchall()
+
+
+def exercise(work, family, folder, expected, install, *, upgrade=False, stored=None):
+    stored = stored or expected
     process = subprocess.Popen([str(work / "FontStudio.exe"), str(folder)], cwd=work)
     try:
         hwnd = wait(
-            lambda: find(f" — {folder.name} ({len(list(folder.glob('*.ttf')))})"), "Preview did not open", 60
+            lambda: find(
+                f" — {folder.name} ({len(list(folder.glob('*.ttf')))} קובצי גופן) · תצוגה ללא העתקה"
+            ),
+            "Preview did not open",
+            60,
         )
-        if install:
+        if install or upgrade:
             press(hwnd, 0x20)  # import
-            wait(lambda: counts(work, family) == expected, "Incorrect imported weight count")
-            time.sleep(0.6)
+            wait(lambda: find(" · תוצאות הייבוא"), "Import did not finish")
+            assert counts(work, family) == stored
+            if upgrade:
+                assert regular_versions(work, family) == [("1.0", 1), ("2.0", 0)]
         press(hwnd, 0x77)  # F8 opens the family's weight list
         total, active = expected
         dialog = wait(lambda: find(f"{family} ({active}/{total})"), "Incorrect state in weight dialog")
         print("WEIGHTS packaged UI", windows().get(dialog), "database", counts(work, family), flush=True)
-        assert counts(work, family) == expected
-        if install:
-            press(dialog, 0x09)  # from Close to Install
+        assert counts(work, family) == stored
+        if install or upgrade:
+            press(dialog, 0x09)  # from Close to Install or Update
             press(dialog, 0x20)  # explicit confirmation
-            wait(lambda: counts(work, family) == (total, total), "Installation failed")
+            if upgrade:
+                wait(lambda: regular_versions(work, family) == [("1.0", 0), ("2.0", 1)], "Update failed")
+            else:
+                wait(lambda: counts(work, family) == (total, total), "Installation failed")
             time.sleep(0.6)
         else:
             # Escape closes on key-down, so a subsequent key-up would target a destroyed HWND.
@@ -239,7 +257,7 @@ def run(exe):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         work = Path(tmp)
         shutil.copy2(exe, work / "FontStudio.exe")
-        first, rest, all_faces = [work / n for n in ("ראשון", "השלמה", "משפחה")]
+        first, rest, all_faces = [work / n for n in ("ראשון", "נוספים", "משפחה")]
         for folder in (first, rest, all_faces):
             folder.mkdir()
         source = {}
@@ -258,7 +276,8 @@ def run(exe):
             print("INSTALL verified registry and hashes", sorted(weights), flush=True)
             subprocess.run([sys.executable, __file__, "--gdi", family, *map(str, weights)], check=True)
 
-        orphan = None
+        orphan = previous = None
+        fixtures = list(source.values())
         try:
             exercise(work, family, first, (1, 0), True)
             verify([400])
@@ -277,8 +296,40 @@ def run(exe):
             verify(STYLES)
             exercise(work, family, all_faces, (9, 9), False)
             print("INSTALL verified repair of the missing weight and another clean restart", flush=True)
+            # A new version is a second file, not an extra weight. Update Regular only.
+            newer = work / "גרסאות"
+            newer.mkdir()
+            path = newer / "Regular-2.ttf"
+            build_font(path, family, 400, "2.0")
+            previous = registered(family)[f"{family} (Regular)"]
+            old_bytes = source[400]
+            source[400] = path.read_bytes()
+            fixtures.append(source[400])
+            exercise(work, family, newer, (9, 9), False, upgrade=True, stored=(10, 9))
+            verify(STYLES)
+            assert previous.read_bytes() == old_bytes
+            shutil.copy2(path, all_faces)
+            # Check actual Windows state on a cold start even if the DB claims the opposite.
+            with sqlite3.connect(database(work)) as db:
+                db.execute(
+                    "UPDATE fonts SET installed=1-installed WHERE family=? AND subfamily='Regular'", (family,)
+                )
+            exercise(work, family, all_faces, (9, 9), False, stored=(10, 9))
+            assert regular_versions(work, family) == [("1.0", 0), ("2.0", 1)]
+            verify(STYLES)
+            print(
+                "VERSIONS confirmed 10 files, 9 installed styles, Regular 1.0 -> 2.0, old file preserved, restart verified",
+                flush=True,
+            )
         finally:
-            unregister(family, source.values())
+            unregister(family, fixtures)
+            if (
+                previous
+                and previous.exists()
+                and previous.name.startswith(family)
+                and previous.read_bytes() in fixtures
+            ):
+                previous.unlink()
             if orphan:
                 orphan.unlink(missing_ok=True)
 
