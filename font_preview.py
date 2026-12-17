@@ -65,7 +65,10 @@ def raster(spec):
             data = preview_bytes(data, spec.digest, encoding=spec.encoding)
         rtl = bool(re.fullmatch(r"[א-ת ]+", spec.text))
         if len(spec.text) <= 256 and (rtl or re.fullmatch(r"[a-zA-Z0-9 ]+", spec.text)):
-            image = draw_line(spec, data, rtl)
+            try:
+                image = draw_line(spec, data, rtl)
+            except (RuntimeError, TypeError, ValueError, OverflowError):
+                image = None
             if image is not None:
                 return image
         if spec.multi and not spec.encoding:

@@ -422,7 +422,7 @@ class WindowTests(LibraryCase):
     def test_switch_english_all_hebrew_with_legacy_keyboard_and_bilingual_fonts(self):
         from string import ascii_letters, ascii_uppercase
 
-        from PySide6.QtGui import QRawFont
+        from PySide6.QtGui import QImage, QRawFont
         from test_languages import HEBREW, keyboard_font, legacy_page
 
         keyboard = keyboard_font(self.root / "keyboard.ttf")
@@ -445,9 +445,20 @@ class WindowTests(LibraryCase):
         all_fonts = display("all")
         for family in ("Keyboard", "Legacy"):
             row = next(r for r in w.model.items if r["family"] == family)
-            font = QRawFont.fromFont(w.fonts.get(row, 22))
+            requested = w.fonts.get(row, 22)
+            font = QRawFont.fromFont(requested, ui.QFontDatabase.Hebrew)
+            ids = font.glyphIndexesForString(HEBREW)
+            self.assertEqual(
+                font.familyName(), requested.family(), (family, row["languages"], font.familyName())
+            )
             self.assertTrue(font.familyName().startswith("FS"))
-            self.assertTrue(all(font.glyphIndexesForString(HEBREW)))
+            self.assertEqual(len(ids), len(HEBREW))
+            self.assertTrue(all(ids), (family, row["languages"], font.familyName(), ids))
+            # Test the actual scrolling path separately from the dialog's Qt font.
+            key = w.list.samples.key(row, ui.QRect(0, 0, 850, 80))._replace(text=HEBREW)
+            image = ui.raster(key)
+            self.assertIsInstance(image, QImage, family)
+            self.assertTrue(any(bytes(image.constBits())), family)
         hebrew = display("he")
         self.assertEqual(set(hebrew), {"Studio Test", "Dual", "Keyboard", "Other", "Legacy"})
         for family, sentence in hebrew.items():

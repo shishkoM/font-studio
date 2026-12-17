@@ -38,6 +38,17 @@ class FastScanTests(LibraryCase):
         self.assertTrue(self.filtered("Other"))
         self.assertTrue(self.filtered(status="missing"))
 
+    def test_corrupt_replacement_invalidates_the_old_digest_and_can_be_repaired(self):
+        self.scan(self.regular)
+        path = Path(self.filtered()[0]["path"])
+        original = path.read_bytes()
+        path.write_bytes(b"broken font")
+        self.assertEqual(self.scan(self.library, reconcile=True)["skipped"], 1)
+        self.assertIsNone(self.filtered(status="missing")[0]["path"])
+        path.write_bytes(original)
+        self.scan(self.library, reconcile=True)
+        self.assertFalse(self.filtered(status="missing"))
+
     def test_preview_cache_is_session_only_and_import_checks_content(self):
         def preview():
             target = lib.Database(preview_dir=self.root)

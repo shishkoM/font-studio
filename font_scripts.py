@@ -329,6 +329,9 @@ def map_preview_hebrew(font, encoding):
     font["cmap"].tables = tables
     os2 = font.get("OS/2")
     if os2 is not None:
+        # The Windows font matcher also considers the script coverage bits.
+        # Do not advertise a private-use symbol charset for the remapped copy.
+        os2.recalcUnicodeRanges(font)
         os2.ulUnicodeRange1 |= 1 << 11
         if os2.panose.bFamilyType == 5:
             os2.panose.bFamilyType = 0

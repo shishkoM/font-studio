@@ -1049,6 +1049,7 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
             stamp = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             if cached and cached[:3] == stamp:
                 digest = cached[3]
+                verified[src] = digest
                 result["duplicates"] += 1
                 if is_installed:
                     installed_digests.add(digest)
@@ -1068,6 +1069,8 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
                     checkpoint(cancel)
                 else:
                     digest = file_hash(src, cancel)
+                # Even a replacement that cannot be parsed invalidates the old digest.
+                verified[src] = digest
                 records = read_source(db, src, is_installed, digest, cancel, cache_db=cache_db, data=data)
                 data = None
                 if previews is not None and not collection:
@@ -1082,7 +1085,6 @@ def scan_fonts(db, roots, cancel, progress, *, reconcile=False, include_installe
                     installed_digests.update(record[-1] for record in records)
                 result["imported"] += added
                 result["duplicates"] += len(records) - added
-            verified[src] = digest
         except ScanCancelled:
             break
         except sqlite3.Error:
