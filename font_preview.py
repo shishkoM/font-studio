@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from io import BytesIO
 from pathlib import Path
@@ -66,8 +67,15 @@ def raster(spec):
         rtl = bool(re.fullmatch(r"[א-ת ]+", spec.text))
         if len(spec.text) <= 256 and (rtl or re.fullmatch(r"[a-zA-Z0-9 ]+", spec.text)):
             try:
-                image = draw_line(spec, data, rtl)
-            except (RuntimeError, TypeError, ValueError, OverflowError):
+                if os.name == "nt":
+                    # The Windows QRawFont backend can retain native font data
+                    # after a thumbnail has been evicted. Use a scoped collection.
+                    from windows_preview import render
+
+                    image = render(spec, canvas(spec), data, rtl)
+                else:
+                    image = draw_line(spec, data, rtl)
+            except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
                 image = None
             if image is not None:
                 return image
@@ -122,7 +130,14 @@ def draw_line(spec, data, rtl):
     try:
         painter.setRenderHint(QPainter.TextAntialiasing)
         painter.setPen(QColor(spec.color))
-        painter.drawGlyphRun(QPointF(0, 0), run)
+        if size > 64:
+            # Qt's offscreen glyph cache can return blank runs above 64 physical pixels.
+            painter.setRenderHint(QPainter.Antialiasing)
+            paths = {glyph: raw.pathForGlyph(glyph) for glyph in set(visible)}
+            for glyph, pos in zip(visible, positions):
+                painter.fillPath(paths[glyph].translated(pos), QColor(spec.color))
+        else:
+            painter.drawGlyphRun(QPointF(0, 0), run)
         if elide:
             font = QFont()
             font.setPixelSize(round(size * 0.8))

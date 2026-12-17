@@ -81,10 +81,13 @@ def bench(base):
     bar = w.list.verticalScrollBar()
     assert bar.maximum() > 5000
     height = w.list.visualRect(w.model.index(0)).height()
-    for direction, positions in [
+    passes = [
         ("down", range(0, bar.maximum(), height // 2)),
         ("up", range(bar.maximum(), 0, -height // 2)),
-    ]:
+    ]
+    if os.getenv("FONTSTUDIO_EXTRA_SCROLL"):
+        passes += [(direction + "_again", steps) for direction, steps in passes]
+    for direction, positions in passes:
         samples = []
         start = time.perf_counter()
         for pos in positions:

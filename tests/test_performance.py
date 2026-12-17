@@ -95,6 +95,22 @@ class PerformanceWindowTests(LibraryCase):
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setLayoutDirection(Qt.RightToLeft)
 
+    def test_same_name_previews_use_the_selected_outlines_and_release_the_source(self):
+        images = []
+        for i, bounds in enumerate(((0, 720), (0, 270), (0, 720))):
+            path = build_font(self.root / f"face-{i}.ttf", "Same Name", letters="אב", vertical={"א": bounds})
+            spec = ui.Sample(str(path), lib.file_hash(path), None, True, "אאא", "#253655", 48, 400, 90, 1.5)
+            image = ui.raster(spec)
+            self.assertIsInstance(image, QImage)
+            path.unlink()
+            self.assertEqual(image.devicePixelRatio(), 1.5)
+            left = image.copy(0, 0, 220, 135)
+            self.assertFalse(any(bytes(left.constBits())))
+            images.append(sum(bytes(image.constBits())[3::4]))
+        self.assertGreater(images[1], 0)
+        self.assertGreater(images[0], images[1] * 1.5)
+        self.assertEqual(images[0], images[2])
+
     def setup_list(self):
         self.scan(self.regular)
         win = ui.FontStudio()
