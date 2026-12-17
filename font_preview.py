@@ -27,11 +27,11 @@ class Sample(NamedTuple):
     scale: float
 
 
-def preview_bytes(data, digest, *, encoding=None):
+def preview_bytes(data, digest, *, encoding=None, prefix="FS"):
     """Give parallel versions distinct names when they need global Qt registration."""
     from fontTools.ttLib import TTFont
 
-    alias = "FS" + digest[:20]
+    alias = prefix + digest[:20]
     with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
         if encoding:
             map_preview_hebrew(font, encoding)
@@ -62,8 +62,6 @@ def raster(spec):
     """
     try:
         data = Path(spec.path).read_bytes()
-        if spec.encoding:
-            data = preview_bytes(data, spec.digest, encoding=spec.encoding)
         rtl = bool(re.fullmatch(r"[א-ת ]+", spec.text))
         if len(spec.text) <= 256 and (rtl or re.fullmatch(r"[a-zA-Z0-9 ]+", spec.text)):
             try:
@@ -72,15 +70,26 @@ def raster(spec):
                     # after a thumbnail has been evicted. Use a scoped collection.
                     from windows_preview import render
 
-                    image = render(spec, canvas(spec), data, rtl)
+                    # Windows can reuse outlines across private collections
+                    # with identical family names. Isolate parallel versions
+                    # from each other and from the dialog's Qt registrations.
+                    source = (
+                        preview_bytes(data, spec.digest, encoding=spec.encoding, prefix="FW")
+                        if spec.multi or spec.encoding
+                        else data
+                    )
+                    image = render(spec, canvas(spec), source, rtl)
                 else:
-                    image = draw_line(spec, data, rtl)
+                    source = (
+                        preview_bytes(data, spec.digest, encoding=spec.encoding) if spec.encoding else data
+                    )
+                    image = draw_line(spec, source, rtl)
             except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError, OverflowError):
                 image = None
             if image is not None:
                 return image
-        if spec.multi and not spec.encoding:
-            return preview_bytes(data, spec.digest)
+        if spec.multi or spec.encoding:
+            return preview_bytes(data, spec.digest, encoding=spec.encoding)
         return data
     except Exception:
         # A missing file or unreadable font affects just its own preview.
