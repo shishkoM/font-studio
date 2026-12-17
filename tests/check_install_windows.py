@@ -2,6 +2,7 @@
 
 import ctypes as c
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -317,8 +318,23 @@ def run(exe):
         fixtures = list(source.values())
         try:
             exercise(work, family, first, (1, 0), True)
+            with sqlite3.connect(database(work)) as db:
+                tags = db.execute("SELECT languages FROM fonts WHERE family=?", (family,)).fetchone()[0]
+                assert "en" not in json.loads(tags), tags
+                print("LANGUAGE packaged EXE excluded single-A fixture from English", flush=True)
+                db.execute(
+                    "UPDATE fonts SET language_revision=0,languages=? WHERE family=?",
+                    (json.dumps(["en"]), family),
+                )
             verify([400])
             exercise(work, family, rest, (9, 1), True)
+            with sqlite3.connect(database(work)) as db:
+                rev, tags = db.execute(
+                    "SELECT language_revision,languages FROM fonts WHERE family=? AND subfamily='Regular'",
+                    (family,),
+                ).fetchone()
+                assert rev > 0 and "en" not in json.loads(tags), (rev, tags)
+                print("LANGUAGE packaged EXE corrected stale classification after restart", flush=True)
             verify(STYLES)
             # Stale flags must be repaired from Windows, even before the scheduled full scan.
             with sqlite3.connect(database(work)) as db:

@@ -12,32 +12,12 @@ import sys
 import tempfile
 import threading
 import time
-from bisect import bisect_left
 from pathlib import Path
+
+from font_scripts import LANGUAGE_REVISION, font_languages
 
 FONT_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
 EXTENSIONS = {".ttf", ".otf", ".ttc", ".otc"}
-SCRIPT_RANGES = {
-    "he": [(0x0590, 0x05FF), (0xFB1D, 0xFB4F)],
-    "en": [(0x0041, 0x005A), (0x0061, 0x007A)],
-    "ar": [(0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
-    "ru": [(0x0400, 0x052F)],
-    "el": [(0x0370, 0x03FF), (0x1F00, 0x1FFF)],
-    "zh": [(0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF)],
-    "ja": [(0x3040, 0x30FF), (0x31F0, 0x31FF)],
-    "ko": [(0xAC00, 0xD7AF), (0x1100, 0x11FF)],
-}
-
-
-def font_languages(font):
-    """Check the sorted cmap once, even for fonts with tens of thousands of glyphs."""
-    points = sorted(font.getBestCmap() or {})
-
-    def covers(start, end):
-        index = bisect_left(points, start)
-        return index < len(points) and points[index] <= end
-
-    return [lang for lang, ranges in SCRIPT_RANGES.items() if any(covers(a, b) for a, b in ranges)]
 
 
 def app_root() -> Path:
@@ -337,6 +317,10 @@ class Database:
             columns = {r[1] for r in self.conn.execute("PRAGMA table_info(fonts)")}
             if "languages" not in columns:
                 self.conn.execute("ALTER TABLE fonts ADD COLUMN languages TEXT NOT NULL DEFAULT '[]'")
+            if "language_revision" not in columns:
+                self.conn.execute("ALTER TABLE fonts ADD COLUMN language_revision INTEGER NOT NULL DEFAULT 0")
+            elif "languages" not in columns:
+                self.conn.execute("UPDATE fonts SET language_revision=0")
             for field in ("version", "variant"):
                 if field not in columns:
                     self.conn.execute(f"ALTER TABLE fonts ADD COLUMN {field} TEXT")
@@ -352,13 +336,16 @@ class Database:
             self.conn.execute("""CREATE TABLE IF NOT EXISTS system_styles (
                 path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, created INTEGER, styles TEXT)""")
 
-    def fill_versions(self, stop=None):
+    def fill_metadata(self, stop=None, progress=None):
         """Read old catalogs once, in batches on the worker, without changing their font files."""
         with self.lock:
             rows = self.conn.execute(
-                "SELECT path,sha256 FROM fonts WHERE variant IS NULL AND missing=0"
+                "SELECT path,sha256 FROM fonts WHERE (variant IS NULL OR language_revision < ?) AND missing=0",
+                (LANGUAGE_REVISION,),
             ).fetchall()
         for i in range(0, len(rows), 64):
+            if progress:
+                progress(i, len(rows), f"מעדכן זיהוי שפות בספרייה · נבדקו {i:,} מתוך {len(rows):,} קבצים")
             changes = []
             for path, digest in rows[i : i + 64]:
                 if stop and stop.is_set():
@@ -367,19 +354,25 @@ class Database:
                     source = Path(path)
                     if not source.is_file() or file_hash(source, stop) != digest:
                         continue
-                    _, _, _, _, version, variant, _ = font_metadata(source, stop, languages=False)[0]
-                    changes.append((version, variant, digest))
+                    _, _, _, tags, version, variant, _ = font_metadata(source, stop)[0]
+                    changes.append((version, variant, json.dumps(tags), LANGUAGE_REVISION, digest))
                 except ScanCancelled:
                     return
                 except Exception:
                     # An unreadable legacy file must not prevent opening the rest of the library.
                     continue
             with self.lock, self.conn:
-                self.conn.executemany("UPDATE fonts SET version=?, variant=? WHERE sha256=?", changes)
+                self.conn.executemany(
+                    "UPDATE fonts SET version=?, variant=?, languages=?, language_revision=? WHERE sha256=?",
+                    changes,
+                )
 
-    def refresh_installations(self, stop, *, cache_db=None):
+        if rows and progress:
+            progress(len(rows), len(rows), "זיהוי השפות הסתיים. בודק אילו גופנים מותקנים…")
+
+    def refresh_installations(self, stop, *, cache_db=None, progress=None):
         """Match installed versions by their actual hash, including other builds of a known style."""
-        self.fill_versions(stop)
+        self.fill_metadata(stop, progress)
         cache_db = cache_db or self
         with self.lock:
             known = dict(self.conn.execute("SELECT sha256, installed FROM fonts"))
@@ -527,7 +520,7 @@ class Database:
 
     def catalog(self, stop=None):
         """Build a snapshot off the UI thread. Searches do not touch SQLite or disk."""
-        self.fill_versions(stop)
+        self.fill_metadata(stop)
         with self.lock:
             cursor = self.conn.execute("""
                 SELECT family, subfamily, weight, languages, path, source_path, installed, missing,
@@ -595,12 +588,16 @@ class Database:
                     or file_hash(dest, cancel) != digest
                 ):
                     return []
+                if face["language_revision"] < LANGUAGE_REVISION:
+                    tags = font_metadata(dest, cancel)[0][3]
+                else:
+                    tags = json.loads(face["languages"])
                 result.append(
                     (
                         face["family"],
                         face["subfamily"],
                         face["weight"],
-                        json.loads(face["languages"]),
+                        tags,
                         face["version"],
                         face["variant"],
                         index,
@@ -626,7 +623,7 @@ class Database:
                         replace
                         or old["missing"]
                         or (installed and not old["installed"])
-                        or old["languages"] == "[]"
+                        or old["language_revision"] < LANGUAGE_REVISION
                         or old["variant"] is None
                     ):
                         path = str(dest) if replace else old["path"]
@@ -634,7 +631,7 @@ class Database:
                         self.conn.execute(
                             """
                             UPDATE fonts SET path=?,source_path=?,size=?,missing=0,
-                                installed=MAX(installed,?),languages=?,version=?,variant=? WHERE id=?
+                                installed=MAX(installed,?),languages=?,version=?,variant=?,language_revision=? WHERE id=?
                             """,
                             (
                                 path,
@@ -644,14 +641,15 @@ class Database:
                                 json.dumps(languages),
                                 version,
                                 variant,
+                                LANGUAGE_REVISION,
                                 old["id"],
                             ),
                         )
                     continue
                 self.conn.execute(
                     """
-                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,sha256,added_at,languages,installed,version,variant,favorite)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
+                    INSERT INTO fonts(family,subfamily,weight,path,source_path,size,sha256,added_at,languages,installed,version,variant,language_revision,favorite)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,COALESCE((SELECT MAX(favorite) FROM fonts WHERE family=? COLLATE NOCASE),0))
                 """,
                     (
                         family,
@@ -666,6 +664,7 @@ class Database:
                         int(installed),
                         version,
                         variant,
+                        LANGUAGE_REVISION,
                         family,
                     ),
                 )
@@ -795,17 +794,22 @@ def folder_catalog(catalog, matched):
 
 
 def match_version(face, terms, language):
-    # Prefer the installed version for ordinary browsing, then search older builds too.
-    candidates = face["versions"]
-    if not terms and language == "all":
+    # In all languages, give the same Hebrew face priority as in the Hebrew filter.
+    if not terms and language == "all" and (not face["multi"] or '"he"' in face["languages"]):
         return face
-    ordered = sorted(candidates, key=lambda f: (f["missing"], not f["installed"]))
+    ordered = sorted(face["versions"], key=lambda f: (f["missing"], not f["installed"]))
+    first = None
     for file in ordered:
         if language != "all" and f'"{language}"' not in file["languages"]:
             continue
-        if all(term in file["search"] for term in terms):
+        if not all(term in file["search"] for term in terms):
+            continue
+        first = first or file
+        if language != "all" or file["missing"]:
+            return first
+        if '"he"' in file["languages"]:
             return file
-    return None
+    return first
 
 
 def filter_catalog(catalog, query="", favorites=False, language="all", status="all", sort="name"):
@@ -828,11 +832,14 @@ def filter_catalog(catalog, query="", favorites=False, language="all", status="a
         match = None
         for face in family["faces"]:
             candidate = match_version(face, terms, language)
-            if candidate:
+            if not candidate:
+                continue
+            preferred = not candidate["missing"] and (language != "all" or '"he"' in candidate["languages"])
+            if preferred or match is None or (match["missing"] and not candidate["missing"]):
                 match = candidate
                 multiple = face["multi"]
-                if not match["missing"]:
-                    break
+            if preferred:
+                break
         if match:
             result.append(
                 dict(
@@ -894,7 +901,7 @@ def read_source(db, src, installed, digest, cancel=None):
             cache_root=db.preview_dir,
         )
     old = db.lookup(digest)
-    if old and old["languages"] != "[]" and old["variant"] is not None:
+    if old and old["language_revision"] >= LANGUAGE_REVISION and old["variant"] is not None:
         family, style, weight = old["family"], old["subfamily"], old["weight"]
         languages = json.loads(old["languages"])
         version, variant = old["version"], old["variant"]

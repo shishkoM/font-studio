@@ -90,6 +90,7 @@ from font_library import (
     update_windows_font,
     version_key,
 )
+from font_scripts import KEYBOARD_TAG, map_preview_hebrew
 
 APP_NAME = "Font Studio"
 APP_TITLE = APP_NAME
@@ -319,7 +320,7 @@ def populate_versions(combo, style, digest):
     combo.setEnabled(any(not file["missing"] for file in style["versions"]))
 
 
-def preview_bytes(data, digest):
+def preview_bytes(data, digest, *, keyboard=False):
     """Give parallel versions distinct temporary names so Qt resolves the selected outlines."""
     from io import BytesIO
 
@@ -327,6 +328,8 @@ def preview_bytes(data, digest):
 
     alias = "FS" + digest[:20]
     with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
+        if keyboard:
+            map_preview_hebrew(font)
         names = font["name"]
         for record in names.names:
             if record.nameID in (1, 3, 4, 6, 16, 18, 21, 25):
@@ -350,7 +353,9 @@ class PreviewFonts:
         path = face.get("path")
         if not path:
             return None
-        key = (path, "version") if face.get("multi") else path
+        keyboard = KEYBOARD_TAG in face.get("languages", "")
+        alias = face.get("multi") or keyboard
+        key = (path, keyboard) if alias else path
         if key in self.cache:
             self.cache.move_to_end(key)
         else:
@@ -364,9 +369,9 @@ class PreviewFonts:
                 len(self.cache) >= self.MAX_FONTS or self.cached_bytes + len(data) > self.MAX_BYTES
             ):
                 self._evict_oldest()
-            if face.get("multi"):
+            if alias:
                 try:
-                    data = preview_bytes(data, face.get("digest") or face["sha256"])
+                    data = preview_bytes(data, face.get("digest") or face["sha256"], keyboard=keyboard)
                 except Exception:
                     return None
             fid = QFontDatabase.addApplicationFontFromData(data)
@@ -832,6 +837,7 @@ class TryDialog(QDialog):
         self.text = QTextEdit()
         self.text.setAcceptRichText(False)
         self.text.setPlainText(owner.sample_text(row))
+        self.text.document().setModified(False)
         self.text.setPlaceholderText("הקלידו כאן כדי לנסות את הגופן")
         self.text.setStyleSheet(f"QTextEdit {{color:{owner.preview_color()};}}")
         layout.addWidget(self.text, 1)
@@ -862,6 +868,11 @@ class TryDialog(QDialog):
         self.failure.setVisible(not font)
         self.text.setVisible(bool(font))
         if font:
+            if not self.text.document().isModified():
+                sample = self.owner.sample_text(face)
+                if sample != self.text.toPlainText():
+                    self.text.setPlainText(sample)
+                    self.text.document().setModified(False)
             self.text.setFont(font)
             self.text.document().setDefaultFont(font)
 
@@ -1426,6 +1437,10 @@ class FontStudio(QMainWindow):
         filters.addWidget(self.search, 1)
         self.language = ComboBox()
         self.language.setAccessibleName("שפה")
+        self.language.setToolTip(
+            "בכל השפות מוצגת דוגמה בעברית כשיש גופן מתאים במשפחה.\n"
+            "באנגלית מוצגים גופנים שיש בהם אלפבית לטיני מלא באותיות קטנות או גדולות."
+        )
         for code, label in LANGUAGE_LABELS:
             self.language.addItem(label, code)
         self.language.setCurrentIndex(max(0, self.language.findData(self.settings["language"])))
@@ -1721,13 +1736,22 @@ class FontStudio(QMainWindow):
         if custom.strip():
             return custom
         lang = self.language.currentData()
-        if lang == "all":
-            lang = next((k for k in LANGUAGE_SAMPLES if f'"{k}"' in row["languages"]), "he")
-        if self.sample_mode.currentIndex() == 1:
-            if lang == "he":
-                return SAMPLE_ALPHABET
-            if lang == "en":
-                return "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz"
+        tags = row["languages"]
+        if lang == "all" or f'"{lang}"' not in tags:
+            # Keep the Hebrew sample even when a face also has Latin glyphs.
+            lang = "he" if '"he"' in tags else next((k for k in LANGUAGE_SAMPLES if f'"{k}"' in tags), "he")
+        alphabet = self.sample_mode.currentIndex() == 1
+        if lang == "he" and alphabet:
+            return SAMPLE_ALPHABET
+        if lang == "en":
+            latin = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            sample = latin if alphabet else LANGUAGE_SAMPLES["en"]
+            if '"en-x-upper"' in tags:
+                return sample.upper()
+            if '"en-x-lower"' in tags:
+                return sample.lower()
+            if alphabet:
+                return latin + " " + latin.lower()
         return LANGUAGE_SAMPLES.get(lang, SAMPLE_SENTENCE)
 
     def focus_search(self):
@@ -2008,7 +2032,7 @@ class FontStudio(QMainWindow):
             db = Database()
             try:
                 if os.name == "nt":
-                    db.refresh_installations(stop)
+                    db.refresh_installations(stop, progress=progress)
                 return db, db.catalog(stop)
             except Exception:
                 db.close()

@@ -22,18 +22,24 @@ import font_library as lib
 import font_studio as ui
 
 
-def build_font(path, family="Studio Test", style="Regular", codepoint=0x05D0):
+def build_font(
+    path, family="Studio Test", style="Regular", letters="אבגדהוזחטיךכלםמןנסעףפץצקרשת", *, vertical=None
+):
     """Small genuine fonts, independent of the OS and local font collection."""
     builder = FontBuilder(1000, isTTF=True)
-    glyphs = [".notdef", "letter"]
-    builder.setupGlyphOrder(glyphs)
-    builder.setupCharacterMap({codepoint: "letter"})
-    pen = TTGlyphPen(None)
-    pen.moveTo((80, 0))
-    pen.lineTo((80, 650))
-    pen.lineTo((440, 0))
-    pen.closePath()
-    builder.setupGlyf({"letter": pen.glyph(), ".notdef": TTGlyphPen(None).glyph()})
+    cmap = {ord(ch): f"g{ord(ch)}" for ch in letters}
+    glyphs = {".notdef": TTGlyphPen(None).glyph()}
+    for i, (code, name) in enumerate(cmap.items()):
+        low, high = (vertical or {}).get(chr(code), (0, 650))
+        pen = TTGlyphPen(None)
+        pen.moveTo((80, low))
+        pen.lineTo((80, high))
+        pen.lineTo((340 + i, low))
+        pen.closePath()
+        glyphs[name] = pen.glyph()
+    builder.setupGlyphOrder(list(glyphs))
+    builder.setupCharacterMap(cmap)
+    builder.setupGlyf(glyphs)
     builder.setupHorizontalMetrics({name: (530, 0) for name in glyphs})
     builder.setupHorizontalHeader(ascent=800, descent=-200)
     builder.setupNameTable(
@@ -75,7 +81,11 @@ class LibraryCase(unittest.TestCase):
         self.db = lib.Database()
         self.addCleanup(self.db.close)
         self.regular = build_font(self.root / "א תו.ttf")
-        self.bold = build_font(self.root / "bold.ttf", style="Bold", codepoint=65)
+        self.bold = build_font(
+            self.root / "bold.ttf",
+            style="Bold",
+            letters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        )
         self.other = build_font(self.root / "other.ttf", family="Other")
         self.cancel = threading.Event()
 
@@ -408,6 +418,45 @@ class WindowTests(LibraryCase):
         index = self.win.model.index(0)
         box = ui.FamilyDelegate.areas(self.win.list.visualRect(index))[key]
         QTest.mouseClick(self.win.list.viewport(), Qt.LeftButton, pos=box.center())
+
+    def test_switch_english_all_hebrew_with_legacy_keyboard_and_bilingual_fonts(self):
+        from string import ascii_letters, ascii_uppercase
+
+        from PySide6.QtGui import QRawFont
+        from test_languages import HEBREW, keyboard_font
+
+        keyboard = keyboard_font(self.root / "keyboard.ttf")
+        bilingual = build_font(self.root / "dual.ttf", "Dual", letters=HEBREW + ascii_letters)
+        caps = build_font(self.root / "caps.ttf", "Caps", letters=ascii_uppercase)
+        self.scan(keyboard, bilingual, caps)
+        self.open_window()
+        w = self.win
+
+        def display(lang):
+            w.language.setCurrentIndex(w.language.findData(lang))
+            w.grab()
+            return {row["family"]: w.sample_text(row) for row in w.model.items}
+
+        english = display("en")
+        self.assertEqual(set(english), {"Studio Test", "Dual", "Caps"})
+        self.assertEqual(english["Dual"], ui.LANGUAGE_SAMPLES["en"])
+        self.assertEqual(english["Caps"], ui.LANGUAGE_SAMPLES["en"].upper())
+        all_fonts = display("all")
+        row = next(r for r in w.model.items if r["family"] == "Keyboard")
+        font = QRawFont.fromFont(w.fonts.get(row, 22))
+        self.assertTrue(font.familyName().startswith("FS"))
+        self.assertTrue(all(font.glyphIndexesForString(HEBREW)))
+        hebrew = display("he")
+        self.assertEqual(set(hebrew), {"Studio Test", "Dual", "Keyboard", "Other"})
+        for family, sentence in hebrew.items():
+            self.assertEqual(sentence, ui.SAMPLE_SENTENCE)
+            self.assertEqual(all_fonts[family], sentence)
+        w.sample_mode.setCurrentIndex(1)
+        self.assertEqual(display("all")["Keyboard"], ui.SAMPLE_ALPHABET)
+        w.preview_text.setText("דוגמה משלי")
+        self.assertEqual(display("he")["Keyboard"], "דוגמה משלי")
+        self.assertEqual(display("all")["Keyboard"], "דוגמה משלי")
+        self.assertNotIn("Keyboard", display("en"))
 
     def test_startup_outer_frame_fits_work_area_with_taskbar_and_scaling(self):
         margins = QMargins(8, 31, 8, 8)

@@ -126,6 +126,8 @@ public static class StudioKeyboard {
         Close-StudioCheck $window 'after-import'
         python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert db.execute('select count(*) from fonts where missing=0 and installed=1').fetchone()[0]==2; db.close(); print('IMPORT verified two hashes, both Arial weights detected as installed, database integrity OK')" $database
         if ($LASTEXITCODE -ne 0) { throw 'Import validation failed' }
+        python -c "import json,sqlite3,sys; db=sqlite3.connect(sys.argv[1]); tags=[json.loads(t) for (t,) in db.execute('select languages from fonts where missing=0 and installed=1')]; assert len(tags)==2 and all({'he','en'} <= set(t) for t in tags), tags; db.close(); print('LANGUAGE packaged EXE detected English and Hebrew in both Arial weights')" $database
+        if ($LASTEXITCODE -ne 0) { throw 'Language validation failed' }
     }
     # The first automatic scan starts 1.8 s after catalog initialization.
     $window = Start-StudioCheck
