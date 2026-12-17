@@ -12,7 +12,13 @@ from test_studio import LibraryCase, build_font
 
 import font_library as lib
 import font_studio as ui
-from font_scripts import HEBREW_KEYS, KEYBOARD_TAG, LANGUAGE_REVISION
+from font_scripts import (
+    ANSI_TAG,
+    HEBREW_KEYS,
+    KEYBOARD_TAG,
+    LANGUAGE_REVISION,
+    SYMBOL_TAG,
+)
 
 HEBREW = "".join(map(chr, range(0x05D0, 0x05EB)))
 
@@ -26,6 +32,35 @@ def keyboard_font(path):
         letters=ascii_letters + ",.;",
         vertical={"i": (-210, 650), "l": (-260, 650), "e": (-180, 650), "h": (365, 650), "k": (0, 855)},
     )
+
+
+def legacy_page(path, offset, *, microsoft_symbol=False):
+    def letter(ch):
+        return chr(offset + ord(ch) - 0x05D0)
+
+    path = build_font(
+        path,
+        "Legacy",
+        letters="".join(map(letter, HEBREW)) + chr(offset - 0xC0),
+        vertical={
+            letter(ch): bounds
+            for ch, bounds in {
+                "ך": (-210, 505),
+                "ן": (-205, 511),
+                "ק": (-208, 513),
+                "ל": (0, 734),
+                "י": (211, 508),
+            }.items()
+        },
+    )
+    if microsoft_symbol:
+        with TTFont(BytesIO(path.read_bytes())) as font:
+            table = font["cmap"].getcmap(3, 1)
+            table.platEncID = 0
+            font["cmap"].tables = [table]
+            font["OS/2"].panose.bFamilyType = 5
+            font.save(path)
+    return path
 
 
 class ScriptTests(LibraryCase):
@@ -55,7 +90,7 @@ class ScriptTests(LibraryCase):
         self.assertFalse(self.filtered(language="en"))
         row = self.filtered(language="he")[0]
         self.assertIn(KEYBOARD_TAG, json.loads(row["languages"]))
-        converted = ui.preview_bytes(original, row["digest"], keyboard=True)
+        converted = ui.preview_bytes(original, row["digest"], encoding=KEYBOARD_TAG)
         with TTFont(BytesIO(converted)) as preview, TTFont(path) as source:
             cmap = preview.getBestCmap()
             self.assertNotIn(ord("."), cmap)
@@ -66,6 +101,24 @@ class ScriptTests(LibraryCase):
                 self.assertEqual(cmap[letter], source.getBestCmap()[key])
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(Path(row["path"]).read_bytes(), original)
+
+    def test_old_windows_symbol_and_hebrew_byte_pages_require_letter_evidence(self):
+        for offset, tag in ((0xF0E0, SYMBOL_TAG), (0xE0, ANSI_TAG)):
+            for symbol in (True, False):
+                with self.subTest(offset=offset, symbol=symbol):
+                    path = legacy_page(self.root / "legacy.ttf", offset, microsoft_symbol=symbol)
+                    self.assertEqual(lib.font_metadata(path)[0][3], ["he", tag])
+                    data = ui.preview_bytes(path.read_bytes(), lib.file_hash(path), encoding=tag)
+                    with TTFont(BytesIO(data)) as preview:
+                        cmap = preview.getBestCmap()
+                        self.assertIsNone(preview["cmap"].getcmap(3, 0))
+                        self.assertIsNotNone(preview["cmap"].getcmap(3, 1))
+                        self.assertIn(32, cmap)
+                        self.assertEqual(
+                            [cmap[ord(ch)] for ch in HEBREW], [f"g{k}" for k in range(offset, offset + 27)]
+                        )
+            other = build_font(self.root / "icons.ttf", letters="".join(map(chr, range(offset, offset + 27))))
+            self.assertNotIn("he", lib.font_metadata(other)[0][3])
 
     def test_dual_mapping_rejects_keyboard_aliases_even_with_uppercase(self):
         path = build_font(self.root / "alias.ttf", "Aliased", letters=HEBREW + ascii_letters + ",.;")

@@ -8,7 +8,15 @@ from struct import unpack_from
 # Hebrew letters in Unicode order (including the five final forms).
 HEBREW_KEYS = dict(zip(range(0x05D0, 0x05EB), map(ord, "tcdsvuzjyhlfkonibxg;p.mera,"), strict=True))
 KEYBOARD_TAG = "he-x-keyboard"
-LANGUAGE_REVISION = 1
+SYMBOL_TAG = "he-x-symbol"
+ANSI_TAG = "he-x-1255"
+# Some Windows symbol fonts shift every byte into the U+F000 private area.
+LEGACY_LAYOUTS = {
+    KEYBOARD_TAG: HEBREW_KEYS,
+    SYMBOL_TAG: {letter: 0xF0E0 + i for i, letter in enumerate(HEBREW_KEYS)},
+    ANSI_TAG: {letter: 0xE0 + i for i, letter in enumerate(HEBREW_KEYS)},
+}
+LANGUAGE_REVISION = 2
 
 SCRIPT_RANGES = {
     "ar": [(0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
@@ -23,6 +31,8 @@ SCRIPT_RANGES = {
 def letter_shapes(font, cmap):
     """Return outline fingerprints and vertical bounds just for the letters of interest."""
     keys = set(HEBREW_KEYS) | set(map(ord, ascii_uppercase + ascii_lowercase + ";,."))
+    for layout in LEGACY_LAYOUTS.values():
+        keys.update(layout.values())
     names = {cmap[key] for key in keys if key in cmap}
     shapes = {}
     if "glyf" in font:
@@ -59,39 +69,55 @@ def letter_shapes(font, cmap):
     }
 
 
-def keyboard_hebrew(cmap, shapes):
-    """Some pre-Unicode fonts put א under t, ב under c, etc. Never infer this from a family name."""
-    if len({shapes[key] for key in HEBREW_KEYS.values() if key in shapes}) < 20:
+def looks_hebrew(layout, cmap, shapes):
+    """Verify an encoding by the letters themselves, independently of the font name."""
+    if len({shapes[key] for key in layout.values() if key in shapes}) < 20:
         return False
     from fontTools.agl import toUnicode
 
     # Both shared glyphs and independent copies of the same outlines occur.
     matches = sum(
         key in shapes and (shapes.get(letter) == shapes[key] or toUnicode(cmap[key]) == chr(letter))
-        for letter, key in HEBREW_KEYS.items()
+        for letter, key in layout.items()
     )
     if matches >= 12:
         return True
 
-    # With generic names and only ASCII slots, use the characteristic baseline
-    # of final nun/kaf and qof, high yod and tall lamed, relative to body letters.
-    if not all(ord(k) in shapes for k in "tcdvbnihlek"):
+    # Legacy post tables often give misleading Latin names to Hebrew letters.
+    # Check the characteristic final forms, qof, high yod and tall lamed
+    # against the median body height. Ordinary accented Latin fails this test.
+    bounds = {chr(letter): shapes[key][1:] for letter, key in layout.items() if key in shapes}
+    body = "אבגדהנמ"
+    if not all(k in bounds for k in body + "ןךקיל"):
         return False
-    bottom = median(shapes[ord(k)][1] for k in "tcdvbn")
-    top = median(shapes[ord(k)][2] for k in "tcdvbn")
+    bottom = median(bounds[k][0] for k in body)
+    top = median(bounds[k][1] for k in body)
     height = top - bottom
     if height <= 0:
         return False
-    descenders = sum(shapes[ord(k)][1] < bottom - 0.12 * height for k in "ile")
-    finals = all(ord(k) in shapes and shapes[ord(k)][1] < bottom - 0.12 * height for k in ";.")
-    yod = shapes[ord("h")][1] > bottom + 0.22 * height
-    lamed = shapes[ord("k")][2] > top + 0.1 * height
+    descenders = sum(bounds[k][0] < bottom - 0.12 * height for k in "ןךק")
+    finals = all(k in bounds and bounds[k][0] < bottom - 0.12 * height for k in "ףץ")
+    yod = bounds["י"][0] > bottom + 0.22 * height
+    lamed = bounds["ל"][1] > top + 0.1 * height
     return descenders >= 2 and descenders + yod + lamed + finals >= 4
+
+
+def preview_encoding(tags):
+    return next((key for key in LEGACY_LAYOUTS if key in tags), None)
+
+
+def source_map(font):
+    cmap = font.getBestCmap()
+    if cmap:
+        return cmap
+    # Older files may contain only a Windows Symbol subtable.
+    symbol = font["cmap"].getcmap(3, 0)
+    return symbol.cmap if symbol else {}
 
 
 def font_languages(font):
     """Keep script tags for filtering and optional private subtags for automatic samples."""
-    cmap = font.getBestCmap() or {}
+    cmap = source_map(font)
     points = sorted(cmap)
 
     def covers(start, end):
@@ -99,15 +125,17 @@ def font_languages(font):
         return index < len(points) and points[index] <= end
 
     tags = []
-    if covers(65, 90) or covers(97, 122) or covers(0x05D0, 0x05EA):
+    if any(covers(a, b) for a, b in ((65, 90), (97, 122), (0xE0, 0xFA), (0x05D0, 0x05EA), (0xF0E0, 0xF0FA))):
         try:
             shapes = letter_shapes(font, cmap)
             native = {shapes[k] for k in HEBREW_KEYS if k in shapes}
-            keyboard = keyboard_hebrew(cmap, shapes)
-            if native or keyboard:
+            legacy = next(
+                (tag for tag, layout in LEGACY_LAYOUTS.items() if looks_hebrew(layout, cmap, shapes)), None
+            )
+            if native or legacy:
                 tags.append("he")
-            if keyboard and len(native) < 20:
-                tags.append(KEYBOARD_TAG)
+            if legacy and len(native) < 20:
+                tags.append(legacy)
 
             def alphabet(letters):
                 # A single A, a box repeated under 26 names, or Hebrew aliases
@@ -117,7 +145,7 @@ def font_languages(font):
 
             os2 = font.get("OS/2")
             symbols = getattr(getattr(os2, "panose", None), "bFamilyType", 0) == 5
-            if not keyboard and not symbols:
+            if legacy != KEYBOARD_TAG and not symbols and font.getBestCmap():
                 lower, upper = alphabet(ascii_lowercase), alphabet(ascii_uppercase)
                 if lower or upper:
                     tags.append("en")
@@ -131,28 +159,48 @@ def font_languages(font):
     return tags
 
 
-def map_preview_hebrew(font):
-    """Patch only the temporary Qt copy, leaving the installed and portable files byte-identical."""
-    cmap = font.getBestCmap()
-    mapped = {letter: cmap[key] for letter, key in HEBREW_KEYS.items() if key in cmap}
-    tables = font["cmap"].tables
-    if not any(table.isUnicode() and table.format in (4, 12) for table in tables):
-        from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+def map_preview_hebrew(font, encoding):
+    """Build a Unicode cmap only for the in-memory copy registered with Qt."""
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
 
+    source = source_map(font)
+    layout = LEGACY_LAYOUTS[encoding]
+    if encoding == SYMBOL_TAG:
+        # Restore spacing, numbers and punctuation from the same Windows byte page.
+        cmap = {
+            k - 0xF000: name
+            for k, name in source.items()
+            if 0xF020 <= k <= 0xF07E and not chr(k - 0xF000).isalpha()
+        }
+    else:
+        cmap = {k: name for k, name in source.items() if k not in layout.values()}
+    if encoding in (ANSI_TAG, SYMBOL_TAG):
+        offset = 0xF000 if encoding == SYMBOL_TAG else 0
+        # Hebrew vowels and punctuation in the Windows Hebrew code page.
+        for byte in range(0xC0, 0xD4):
+            if byte + offset in source and byte != 0xCA:
+                cmap[0x05B0 + byte - 0xC0] = source[byte + offset]
+    cmap.update({letter: source[key] for letter, key in layout.items() if key in source})
+    if 32 not in cmap and "space" in font.getGlyphOrder():
+        cmap[32] = "space"
+    # Windows may prefer a Microsoft symbol subtable over a Unicode table.
+    # Give both DirectWrite and Qt an unambiguous Unicode mapping.
+    tables = []
+    for platform, enc in ((0, 3), (3, 1)):
         table = CmapSubtable.newSubtable(4)
-        table.platformID, table.platEncID, table.language = 3, 1, 0
-        table.cmap = dict(cmap)
-        tables[:] = [t for t in tables if (t.platformID, t.platEncID) != (3, 1)]
+        table.platformID, table.platEncID, table.language = platform, enc, 0
+        table.cmap = {k: v for k, v in cmap.items() if k < 0xFFFF}
         tables.append(table)
-    for table in tables:
-        if table.isUnicode() and table.format in (4, 12):
-            # Remove the repurposed slots as well. In particular, three
-            # periods used for elision would otherwise render as ץץץ.
-            for key in HEBREW_KEYS.values():
-                table.cmap.pop(key, None)
-            table.cmap.update(mapped)
+    if any(k > 0xFFFF for k in cmap):
+        table = CmapSubtable.newSubtable(12)
+        table.platformID, table.platEncID, table.language = 3, 10, 0
+        table.cmap = cmap
+        tables.append(table)
+    font["cmap"].tables = tables
     os2 = font.get("OS/2")
     if os2 is not None:
         os2.ulUnicodeRange1 |= 1 << 11
+        if os2.panose.bFamilyType == 5:
+            os2.panose.bFamilyType = 0
         if hasattr(os2, "ulCodePageRange1"):
-            os2.ulCodePageRange1 |= 1 << 5
+            os2.ulCodePageRange1 = (os2.ulCodePageRange1 & ~(1 << 31)) | (1 << 5)

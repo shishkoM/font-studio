@@ -423,12 +423,13 @@ class WindowTests(LibraryCase):
         from string import ascii_letters, ascii_uppercase
 
         from PySide6.QtGui import QRawFont
-        from test_languages import HEBREW, keyboard_font
+        from test_languages import HEBREW, keyboard_font, legacy_page
 
         keyboard = keyboard_font(self.root / "keyboard.ttf")
         bilingual = build_font(self.root / "dual.ttf", "Dual", letters=HEBREW + ascii_letters)
         caps = build_font(self.root / "caps.ttf", "Caps", letters=ascii_uppercase)
-        self.scan(keyboard, bilingual, caps)
+        symbol = legacy_page(self.root / "symbol.ttf", 0xF0E0, microsoft_symbol=True)
+        self.scan(keyboard, bilingual, caps, symbol)
         self.open_window()
         w = self.win
 
@@ -442,12 +443,13 @@ class WindowTests(LibraryCase):
         self.assertEqual(english["Dual"], ui.LANGUAGE_SAMPLES["en"])
         self.assertEqual(english["Caps"], ui.LANGUAGE_SAMPLES["en"].upper())
         all_fonts = display("all")
-        row = next(r for r in w.model.items if r["family"] == "Keyboard")
-        font = QRawFont.fromFont(w.fonts.get(row, 22))
-        self.assertTrue(font.familyName().startswith("FS"))
-        self.assertTrue(all(font.glyphIndexesForString(HEBREW)))
+        for family in ("Keyboard", "Legacy"):
+            row = next(r for r in w.model.items if r["family"] == family)
+            font = QRawFont.fromFont(w.fonts.get(row, 22))
+            self.assertTrue(font.familyName().startswith("FS"))
+            self.assertTrue(all(font.glyphIndexesForString(HEBREW)))
         hebrew = display("he")
-        self.assertEqual(set(hebrew), {"Studio Test", "Dual", "Keyboard", "Other"})
+        self.assertEqual(set(hebrew), {"Studio Test", "Dual", "Keyboard", "Other", "Legacy"})
         for family, sentence in hebrew.items():
             self.assertEqual(sentence, ui.SAMPLE_SENTENCE)
             self.assertEqual(all_fonts[family], sentence)
@@ -457,6 +459,19 @@ class WindowTests(LibraryCase):
         self.assertEqual(display("he")["Keyboard"], "דוגמה משלי")
         self.assertEqual(display("all")["Keyboard"], "דוגמה משלי")
         self.assertNotIn("Keyboard", display("en"))
+
+    def test_hebrew_on_first_launch_and_restart_even_after_a_saved_filter(self):
+        self.assertEqual(ui.load_settings()["language"], "he")
+        self.config.write_text('{"language":"all","preview_size":31}')
+        self.open_window()
+        self.assertEqual(self.win.language.currentData(), "he")
+        self.assertEqual(self.win.preview_slider.value(), 31)
+        self.win.language.setCurrentIndex(self.win.language.findData("en"))
+        self.assertEqual(self.win.language.currentData(), "en")
+        self.win.close()
+        self.open_window()
+        self.assertEqual(self.win.language.currentData(), "he")
+        self.assertEqual(self.win.preview_slider.value(), 31)
 
     def test_startup_outer_frame_fits_work_area_with_taskbar_and_scaling(self):
         margins = QMargins(8, 31, 8, 8)
@@ -568,6 +583,9 @@ class WindowTests(LibraryCase):
         QTest.mouseClick(picker.open_button, Qt.LeftButton)
         self.wait_until(lambda: not w.busy)
         self.assertTrue(w.scope_import.isVisible())
+        self.assertEqual(w.language.currentData(), "he")
+        self.assertEqual([r["family"] for r in w.model.items], ["Unique Family"])
+        w.language.setCurrentIndex(w.language.findData("all"))
         self.assertEqual(w.model.rowCount(), 2)
         self.assertIn("Unique Family", [r["family"] for r in w.model.items])
         self.assertEqual(w.model.items[0]["preview_subfamily"], "Bold")
@@ -692,6 +710,7 @@ class WindowTests(LibraryCase):
     def test_selection_across_searches_and_preview_dialogs(self):
         self.open_window()
         w = self.win
+        w.language.setCurrentIndex(w.language.findData("all"))
         self.click("check")
         w.search.setText("bold")
         self.wait_until(lambda: w.model.rowCount() == 1)
@@ -729,6 +748,7 @@ class WindowTests(LibraryCase):
         with patch.object(lib, "windows_installed_font_locations", return_value=([], [self.regular], True)):
             w.request_import([self.bold])
             self.wait_until(lambda: not w.busy)
+        self.assertEqual(w.language.currentData(), "all")
         row = w.model.items[0]
         self.assertEqual(len(row["faces"]), 1)
         self.assertEqual(row["count"], 2)
@@ -745,6 +765,7 @@ class WindowTests(LibraryCase):
         dialog.grab()
         dialog.close()
         w.leave_scope()
+        self.assertEqual(w.language.currentData(), "he")
         self.assertEqual(w.status.currentData(), "partial")
         self.assertTrue(w.categories[2].isChecked())
         w.categories[0].click()

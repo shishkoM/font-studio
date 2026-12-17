@@ -90,7 +90,7 @@ from font_library import (
     update_windows_font,
     version_key,
 )
-from font_scripts import KEYBOARD_TAG, map_preview_hebrew
+from font_scripts import map_preview_hebrew, preview_encoding
 
 APP_NAME = "Font Studio"
 APP_TITLE = APP_NAME
@@ -134,7 +134,7 @@ DEFAULT_SETTINGS = {
     "dark_preview_color": "#f3f4ff",
     "last_scan_done": False,
     "last_system_scan": 0,
-    "language": "all",
+    "language": "he",
     "last_folder": "",
     "sidebar": True,
 }
@@ -147,6 +147,9 @@ def load_settings():
         if not isinstance(data, dict):
             return settings
         for key, default in settings.items():
+            # A language filter applies to this session, just like the search query.
+            if key == "language":
+                continue
             value = data.get(key)
             if type(value) is type(default) or (key == "last_system_scan" and isinstance(value, float)):
                 settings[key] = value
@@ -320,7 +323,7 @@ def populate_versions(combo, style, digest):
     combo.setEnabled(any(not file["missing"] for file in style["versions"]))
 
 
-def preview_bytes(data, digest, *, keyboard=False):
+def preview_bytes(data, digest, *, encoding=None):
     """Give parallel versions distinct temporary names so Qt resolves the selected outlines."""
     from io import BytesIO
 
@@ -328,8 +331,8 @@ def preview_bytes(data, digest, *, keyboard=False):
 
     alias = "FS" + digest[:20]
     with TTFont(BytesIO(data), recalcBBoxes=False, recalcTimestamp=False) as font:
-        if keyboard:
-            map_preview_hebrew(font)
+        if encoding:
+            map_preview_hebrew(font, encoding)
         names = font["name"]
         for record in names.names:
             if record.nameID in (1, 3, 4, 6, 16, 18, 21, 25):
@@ -353,9 +356,9 @@ class PreviewFonts:
         path = face.get("path")
         if not path:
             return None
-        keyboard = KEYBOARD_TAG in face.get("languages", "")
-        alias = face.get("multi") or keyboard
-        key = (path, keyboard) if alias else path
+        encoding = preview_encoding(face.get("languages", ""))
+        alias = face.get("multi") or encoding
+        key = (path, encoding) if alias else path
         if key in self.cache:
             self.cache.move_to_end(key)
         else:
@@ -371,7 +374,7 @@ class PreviewFonts:
                 self._evict_oldest()
             if alias:
                 try:
-                    data = preview_bytes(data, face.get("digest") or face["sha256"], keyboard=keyboard)
+                    data = preview_bytes(data, face.get("digest") or face["sha256"], encoding=encoding)
                 except Exception:
                     return None
             fid = QFontDatabase.addApplicationFontFromData(data)
@@ -1444,7 +1447,7 @@ class FontStudio(QMainWindow):
         for code, label in LANGUAGE_LABELS:
             self.language.addItem(label, code)
         self.language.setCurrentIndex(max(0, self.language.findData(self.settings["language"])))
-        self.language.currentIndexChanged.connect(self.change_language)
+        self.language.currentIndexChanged.connect(self.refresh)
         filters.addWidget(self.language)
         self.sort = ComboBox()
         for key, text in (("name", "לפי שם"), ("latest", "נוספו לאחרונה"), ("count", "מספר סגנונות")):
@@ -1758,19 +1761,13 @@ class FontStudio(QMainWindow):
         self.search.setFocus()
         self.search.selectAll()
 
-    def change_language(self):
-        if not self.scope:
-            self.settings["language"] = self.language.currentData()
-        self.save_timer.start()
-        self.refresh()
-
     def reset_filters(self):
         with QSignalBlocker(self.search), QSignalBlocker(self.status), QSignalBlocker(self.language):
             self.search.clear()
             self.status.setCurrentIndex(0)
             self.language.setCurrentIndex(0)
             self.favorites.setChecked(False)
-        self.change_language()
+        self.refresh()
         self.focus_search()
 
     def empty_action(self):
@@ -2297,7 +2294,14 @@ class FontStudio(QMainWindow):
         with QSignalBlocker(self.search), QSignalBlocker(self.language), QSignalBlocker(self.status):
             self.search.clear()
             self.status.setCurrentIndex(0)
-            self.language.setCurrentIndex(0)
+            # Keep the selected language on preview, refresh and import. If
+            # none of the folder files are Hebrew, show what was actually opened.
+            if self.language.currentData() == "he" and not any(
+                '"he"' in f["languages"] and f["sha256"] in result["matched"]
+                for group in catalog
+                for f in files_in(group)
+            ):
+                self.language.setCurrentIndex(self.language.findData("all"))
             self.favorites.setChecked(False)
         self.favorites.setEnabled(not self.preview_dir)
         self.refresh()
