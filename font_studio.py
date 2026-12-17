@@ -25,6 +25,7 @@ from PySide6.QtCore import (
     QSignalBlocker,
     QSize,
     Qt,
+    QTemporaryFile,
     QThreadPool,
     QTimer,
     QUrl,
@@ -327,7 +328,7 @@ def populate_versions(combo, style, digest):
 
 
 class PreviewFonts:
-    """Share a bounded set of in-memory fonts across the list and both dialogs."""
+    """Share bounded Qt font registrations for dialogs and complex text."""
 
     MAX_FONTS = 16
     MAX_BYTES = 16 * 1024 * 1024
@@ -361,12 +362,27 @@ class PreviewFonts:
                     data = preview_bytes(data, face.get("digest") or face["sha256"], encoding=encoding)
                 except Exception:
                     return None
-            fid = QFontDatabase.addApplicationFontFromData(data)
+            private_file = None
+            if os.name == "nt" and alias:
+                # Qt can reuse an in-memory font ID after eviction, returning
+                # the previous file's cmap under a newly registered family.
+                # Give each remapped or versioned dialog face a unique, short-
+                # lived copy. Never hand Qt the path to the user's source.
+                suffix = "otf" if data[:4] == b"OTTO" else "ttf"
+                private_file = QTemporaryFile(
+                    str(Path(tempfile.gettempdir()) / f"FontStudio-XXXXXX.{suffix}")
+                )
+                if not private_file.open() or private_file.write(data) != len(data):
+                    return None
+                private_file.close()
+                fid = QFontDatabase.addApplicationFont(private_file.fileName())
+            else:
+                fid = QFontDatabase.addApplicationFontFromData(data)
             names = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
             used = len(data) if fid >= 0 else 0
-            self.cache[key] = (fid, names, used)
+            self.cache[key] = (fid, names, used, private_file)
             self.cached_bytes += used
-        _, names, _ = self.cache[key]
+        _, names, _, _ = self.cache[key]
         if not names:
             return None
         family = next((n for n in names if n.casefold() == face["family"].casefold()), names[0])
@@ -375,9 +391,11 @@ class PreviewFonts:
         return font
 
     def _evict_oldest(self):
-        _, (fid, _, used) = self.cache.popitem(last=False)
+        _, (fid, _, used, private_file) = self.cache.popitem(last=False)
         if fid >= 0:
             QFontDatabase.removeApplicationFont(fid)
+        if private_file is not None:
+            private_file.remove()
         self.cached_bytes -= used
 
     def clear(self):

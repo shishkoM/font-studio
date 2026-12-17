@@ -38,7 +38,9 @@ def outlines(font, points):
                 continue
             width = unpack_from(">H", widths, min(gid, count - 1) * 4)[0]
             path = QPainterPath()
-            Glyph(data[start:end]).draw(QtPen(None, path), None)
+            glyph = Glyph(data[start:end])
+            glyph.expand(None)  # fontTools 4.50 does not expand a raw glyph in draw().
+            glyph.draw(QtPen(None, path), None)
             result[point] = (path, width)
     remaining = points - result.keys()
     if remaining:
