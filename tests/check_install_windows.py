@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from ctypes import wintypes as wt
+from io import BytesIO
 from pathlib import Path
 
 STYLES = {
@@ -72,7 +73,7 @@ def build_font(path, family, weight, version="1.0"):
     fb.save(path)
 
 
-def check_gdi(family, expected):
+def check_gdi(family, expected_version, expected):
     # No application fonts or Qt in this process. Ask GDI for real weights, not simulated bold.
     class LogFont(c.Structure):
         _fields_ = [
@@ -107,6 +108,40 @@ def check_gdi(family, expected):
             lf.charset = 1
             lf.name = name
             g.EnumFontFamiliesExW(dc, c.byref(lf), collect, 0, 0)
+        # Read the actual Regular face selected for another application. A registry
+        # entry alone would not catch a previous version still active in this session.
+        from fontTools.ttLib import TTFont
+
+        g.CreateFontIndirectW.argtypes = [c.POINTER(LogFont)]
+        g.CreateFontIndirectW.restype = wt.HFONT
+        g.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+        g.SelectObject.restype = wt.HGDIOBJ
+        g.DeleteObject.argtypes = [wt.HGDIOBJ]
+        g.GetFontData.argtypes = [wt.HDC, wt.DWORD, wt.DWORD, c.c_void_p, wt.DWORD]
+        g.GetFontData.restype = wt.DWORD
+        lf = LogFont()
+        lf.name = family
+        lf.charset = 1
+        lf.weight = 400
+        lf.dimensions[0] = -24
+        handle = g.CreateFontIndirectW(c.byref(lf))
+        assert handle
+        original = g.SelectObject(dc, handle)
+        try:
+            assert original
+            size = g.GetFontData(dc, 0, 0, None, 0)
+            assert 0 < size < 2**20, size
+            data = c.create_string_buffer(size)
+            assert g.GetFontData(dc, 0, 0, data, size) == size
+            with TTFont(BytesIO(data.raw)) as font:
+                version = font["name"].getDebugName(5)
+                print("ACTIVE Windows GDI", font["name"].getDebugName(1), version, flush=True)
+                assert font["name"].getDebugName(1) == family
+                assert version == "Version " + expected_version, (version, expected_version)
+        finally:
+            if original:
+                g.SelectObject(dc, original)
+            g.DeleteObject(handle)
     finally:
         u.ReleaseDC(None, dc)
     print("WEIGHTS Windows GDI", sorted(seen), flush=True)
@@ -267,14 +302,16 @@ def run(exe):
             source[w] = path.read_bytes()
             shutil.copy2(path, first if w == 400 else rest)
 
-        def verify(weights):
+        def verify(weights, version="1.0"):
             values = registered(family)
             assert len(values) == len(weights), values
             for w in weights:
                 path = values[f"{family} ({STYLES[w]})"]
                 assert hashlib.sha256(path.read_bytes()).digest() == hashlib.sha256(source[w]).digest()
             print("INSTALL verified registry and hashes", sorted(weights), flush=True)
-            subprocess.run([sys.executable, __file__, "--gdi", family, *map(str, weights)], check=True)
+            subprocess.run(
+                [sys.executable, __file__, "--gdi", family, version, *map(str, weights)], check=True
+            )
 
         orphan = previous = None
         fixtures = list(source.values())
@@ -306,7 +343,7 @@ def run(exe):
             source[400] = path.read_bytes()
             fixtures.append(source[400])
             exercise(work, family, newer, (9, 9), False, upgrade=True, stored=(10, 9))
-            verify(STYLES)
+            verify(STYLES, "2.0")
             assert previous.read_bytes() == old_bytes
             shutil.copy2(path, all_faces)
             # Check actual Windows state on a cold start even if the DB claims the opposite.
@@ -316,7 +353,7 @@ def run(exe):
                 )
             exercise(work, family, all_faces, (9, 9), False, stored=(10, 9))
             assert regular_versions(work, family) == [("1.0", 0), ("2.0", 1)]
-            verify(STYLES)
+            verify(STYLES, "2.0")
             print(
                 "VERSIONS confirmed 10 files, 9 installed styles, Regular 1.0 -> 2.0, old file preserved, restart verified",
                 flush=True,
@@ -342,6 +379,6 @@ if __name__ == "__main__":
     ):
         raise SystemExit("Disposable Windows GitHub-hosted runner required")
     if sys.argv[1] == "--gdi":
-        check_gdi(sys.argv[2], set(map(int, sys.argv[3:])))
+        check_gdi(sys.argv[2], sys.argv[3], set(map(int, sys.argv[4:])))
     else:
         run(Path(sys.argv[1]).resolve())

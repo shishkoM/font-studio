@@ -262,8 +262,27 @@ def version_summary(row):
     return "כמה גרסאות" if latest else "חסרים קבצים"
 
 
+def can_upgrade(style):
+    active = style["active"]
+    return bool(style["update"] and len(active) == 1 and active[0]["managed"])
+
+
+def action_target(row):
+    """Open a family action on a style the user can actually install or update."""
+    group = row.get("whole", row)
+    if group["installable"]:
+        choices = [f for f in group["faces"] if not f["installed"] and not f["missing"]]
+    else:
+        choices = [f for f in group["faces"] if can_upgrade(f)] or [f for f in group["faces"] if f["update"]]
+    if not choices or any(v["sha256"] == row["digest"] for f in choices for v in f["versions"]):
+        return row
+    return dict(row, digest=choices[0]["sha256"])
+
+
 def populate_versions(combo, style, digest):
     selected = -1
+    available = [version_key(f["version"]) for f in style["versions"] if not f["missing"]]
+    unique_latest = len(available) > 1 and all(available) and available[0] > available[1]
     with QSignalBlocker(combo):
         combo.clear()
         seen = set()
@@ -278,8 +297,7 @@ def populate_versions(combo, style, digest):
                     "החדשה ביותר"
                     if style["latest_file"]
                     and file["sha256"] == style["latest_file"]["sha256"]
-                    and style["multi"]
-                    and version_key(file["version"])
+                    and unique_latest
                     else "זמינה"
                 )
             )
@@ -572,9 +590,13 @@ class FamilyDelegate(QStyledItemDelegate):
         summary = version_summary(row)
         family_width = QFontMetrics(self.owner.font()).horizontalAdvance(row["family"])
         budget = min(245, meta.width() - max(146, int(family_width * 1.5) + 18))
-        if budget >= 130:
+        if budget >= 180:
             label(QRect(meta.x(), meta.y(), budget, meta.height()), summary, 13, c["sub"], False, True)
             meta = meta.adjusted(budget + 8, 0, 0, 0)
+        else:
+            # Keep the version visible on small screens even with the sidebar open.
+            label(QRect(meta.x(), meta.y() + 16, meta.width(), 17), summary, 12, c["sub"])
+            meta = meta.translated(0, -9)
         label(meta, row["family"], 16, c["ink"], True)
         count = row["count"]
         styles = "סגנון אחד" if count == 1 else f"{count} סגנונות"
@@ -611,9 +633,7 @@ class FamilyDelegate(QStyledItemDelegate):
         box = a["install"]
         if group["updates"] and not group["installable"] and not self.owner.preview_dir:
             chip(box, c["action"])
-            managed = any(
-                f["update"] and len(f["active"]) == 1 and f["active"][0]["managed"] for f in group["faces"]
-            )
+            managed = any(can_upgrade(f) for f in group["faces"])
             label(box, "עדכון" if managed else "גרסה חדשה", 13, c["accent"], True, True)
         elif group["installed"] == group["count"]:
             glyph(p, "check", box.adjusted(71, 6, -15, -6), c["success"])
@@ -705,7 +725,7 @@ class FamilyList(QListView):
         elif key == "try":
             self.owner.try_family(row)
         elif key in ("install", "styles"):
-            self.owner.install_family(row)
+            self.owner.install_family(action_target(row) if key == "install" else row)
 
     def viewportEvent(self, event):
         from PySide6.QtCore import QEvent
@@ -1013,7 +1033,7 @@ class WeightsDialog(QDialog):
         self.location.setToolTip(file["path"])
         active = style["active"]
         newer = style["update"]
-        can_update = bool(newer and len(active) == 1 and active[0].get("managed") and self.can_change)
+        can_update = self.can_change and can_upgrade(style)
         self.upgrade.setVisible(can_update)
         self.upgrade.setEnabled(not self.owner.busy)
         if can_update:

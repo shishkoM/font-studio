@@ -148,6 +148,19 @@ class VersionWindowTests(LibraryCase):
         self.assertIn("3.14", dlg.versions.currentText())
         self.assertEqual([f["version"] for f in dlg.installation_files()], ["3.14", "7.01"])
 
+    def test_primary_action_selects_the_relevant_weight(self):
+        regular = make(self.root, "Regular", "2.0")
+        old = make(self.root, "Bold", "1.0")
+        new = make(self.root, "Bold", "2.0")
+        self.scan(regular, old, new)
+        self.db.mark_installed(lib.file_hash(regular))
+        row = self.filtered()[0]
+        self.assertEqual(ui.action_target(row)["digest"], lib.file_hash(new))
+        self.db.mark_installed(lib.file_hash(old))
+        row = self.filtered()[0]
+        self.assertEqual(row["digest"], lib.file_hash(regular))
+        self.assertEqual(ui.action_target(row)["digest"], lib.file_hash(old))
+
     def test_installed_version_stays_visible_while_previewing_another(self):
         old = make(self.root, "Regular", "7.00")
         self.scan(old, make(self.root, "Regular", "7.01"), make(self.root, "Bold", "7.01"))
