@@ -4,7 +4,7 @@
 
 **17 בדצמבר 2026** · [בקשת מיזוג 14](https://github.com/shishkoM/font-studio/pull/14) · [יומן שינויים](AGENT-CHANGES.md) · [הנחיות לאייג׳נטים](../AGENTS.md)
 
-המשתמש אישר להעביר ל־`main` את השיפורים שנבדקו בבנייה 49 ולנקות ענפים שסיימו את תפקידם. [קוד המוצר שנארז](https://github.com/shishkoM/font-studio/commit/10a4ce5f582d99907ff31e302bbd743db4bd6ca5) כולל את שיפורי הסריקה והגלילה ואת האריזה המצומצמת. [הורדה קבועה](https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe) · [הורדה של בנייה 49](https://github.com/shishkoM/font-studio/releases/download/build-49/FontStudio.exe) · [בנייה ידנית](https://github.com/shishkoM/font-studio/actions/workflows/build-windows.yml)
+השיפורים שנבדקו בבנייה 49 [מוזגו ל־`main`](https://github.com/shishkoM/font-studio/commit/fde7d388f306482c1a8e10ca49dc013ed5e70e7a). לאחר [מחיקת 14 ענפים](https://github.com/shishkoM/font-studio/actions/runs/50056559894) נשאר רק `main`. ריצה 51 הייתה פעולת תחזוקה. הגרסה להורדה נשארה 49. [קוד המוצר שנארז](https://github.com/shishkoM/font-studio/commit/10a4ce5f582d99907ff31e302bbd743db4bd6ca5) כולל את שיפורי הסריקה והגלילה ואת האריזה המצומצמת. [הורדה קבועה](https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe) · [הורדה של בנייה 49](https://github.com/shishkoM/font-studio/releases/download/build-49/FontStudio.exe) · [בנייה ידנית](https://github.com/shishkoM/font-studio/actions/workflows/build-windows.yml)
 
 **מטרת המוצר** · מנהל גופנים עברי ונייד ל־Windows. צפייה בגופן האמיתי גם כשאינו מותקן, ארכיון, חיפוש והשוואה, התנסות בטקסט אישי, בחירת משקלים והתקנה מבוקרת. המשתמש אמור לקבל EXE שעובד בלי להתקין Python. הפיתוח משתמש ב־Python, Qt ו־fontTools.
 
@@ -37,7 +37,7 @@
 
 `0feb60af4f3208c5219db0b79bab1414eb5b1a2c6b7831e27446e5eb5a77301a`
 
-כדי לפרסם בנייה חדשה יש לבחור את `main` ב־Run workflow. מיזוג לבדו אינו מפעיל בנייה. הגדרת הפרסום תומכת גם בשם ענף השיפורים, כפי שאושר קודם לכן. בעת בדיקת גרסה יש להבדיל בין מספר הבנייה לבין ריצה נפרדת לאימות קישור ההורדה.
+כדי לפרסם בנייה חדשה יש לבחור את `main` ב־Run workflow. מיזוג לבדו אינו מפעיל בנייה. ענף השיפורים נמחק. ההרשאה לעדכון הקישור הקבוע נשמרה לשם `improve/font-studio-library` למקרה שהענף ייווצר מחדש. בעת בדיקת גרסה יש להבדיל בין מספר הבנייה לבין ריצה נפרדת לאימות קישור ההורדה.
 
 ## מפתח משימות ובקשות מיזוג
 
@@ -45,7 +45,7 @@
 
 | פריט | נושא | מצב | תאריך בישראל |
 |---|---|---|---|
-| [PR #14](https://github.com/shishkoM/font-studio/pull/14) | שדרוג ספריית הגופנים, משקלים, השוואה והתקנה | אושר למיזוג | 2026-12-17 |
+| [PR #14](https://github.com/shishkoM/font-studio/pull/14) | שדרוג ספריית הגופנים, משקלים, השוואה והתקנה | מוזג | 2026-12-17 |
 | [PR #13](https://github.com/shishkoM/font-studio/pull/13) | אתחול וסמל שורת משימות | מוזג | 2026-11-05 |
 | [PR #12](https://github.com/shishkoM/font-studio/pull/12) | תצוגת משפחות אופקית | מוזג | 2026-11-05 |
 | [PR #11](https://github.com/shishkoM/font-studio/pull/11) | זיהוי גופנים מותקנים ב־Windows | מוזג | 2026-11-05 |
