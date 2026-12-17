@@ -188,7 +188,8 @@ def exercise(work, family, folder, expected, install):
             wait(lambda: counts(work, family) == (total, total), "Installation failed")
             time.sleep(0.6)
         else:
-            press(dialog, 0x1B)
+            # Escape closes on key-down, so a subsequent key-up would target a destroyed HWND.
+            assert c.windll.user32.PostMessageW(wt.HWND(dialog), 0x10, 0, 0)
         wait(lambda: not find(family + " ("), "Dialog did not close")
         assert c.windll.user32.PostMessageW(wt.HWND(hwnd), 0x10, 0, 0)
         assert process.wait(timeout=15) == 0
@@ -272,6 +273,10 @@ def run(exe):
             assert orphan and orphan.is_file()
             exercise(work, family, all_faces, (9, 8), False)
             print("REOPEN detected one unregistered weight despite leftover file", flush=True)
+            exercise(work, family, all_faces, (9, 8), True)
+            verify(STYLES)
+            exercise(work, family, all_faces, (9, 9), False)
+            print("INSTALL verified repair of the missing weight and another clean restart", flush=True)
         finally:
             unregister(family, source.values())
             if orphan:
