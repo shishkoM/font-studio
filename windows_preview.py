@@ -55,7 +55,9 @@ def render(spec, image, data, rtl):
         check(gdip.GdipGetFontCollectionFamilyList(collection, 1, c.byref(family), c.byref(count)))
         if not count.value or not family:
             return None
-        resources.callback(gdip.GdipDeleteFontFamily, family)
+        # On Windows this is a borrowed pointer into the collection. The
+        # collection frees its families after we dispose the dependent font.
+        # Only a separately cloned family would need GdipDeleteFontFamily.
         size = c.c_float(spec.pixels * spec.scale)
         # One face per library file. Some families contain only bold or italic.
         available = c.c_int()
