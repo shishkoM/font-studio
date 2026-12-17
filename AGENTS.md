@@ -1,5 +1,7 @@
 # Repository instructions
 
+**The user directing the AI has final authority over project decisions.** If the user's request conflicts with project documentation, including an earlier decision or a rule marked mandatory, pause the affected action. Explain what the documentation says and what the user requested, ask the user how to proceed, and wait for their answer. Follow their decision and record it.
+
 ## Mandatory change reporting for every agent
 
 - Before work, read [the project handoff](docs/DEVELOPMENT.md), [the change log](docs/AGENT-CHANGES.md) and the latest repository state. Confirm the branch, base commit, applicable decisions, issue or PR, build and release. Preserve other contributors' changes.
