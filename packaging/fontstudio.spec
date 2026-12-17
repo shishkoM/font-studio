@@ -3,6 +3,8 @@
 
 Packaging-only configuration: font_studio.py and runtime behavior are unchanged.
 """
+import os
+import runpy
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -11,19 +13,25 @@ block_cipher = None
 # Resolve all build inputs relative to this spec file, not the process working directory.
 project_root = Path(SPECPATH).resolve().parent
 
+data_files = [(str(project_root / "assets" / "fontstudio.ico"), "assets")]
+build_number = os.environ.get("GITHUB_RUN_NUMBER", "")
+if build_number.isdecimal():
+    stamp = project_root / "build" / "fontstudio-build.txt"
+    stamp.parent.mkdir(exist_ok=True)
+    stamp.write_text(build_number, encoding="ascii")
+    data_files.append((str(stamp), "assets"))
+
 a = Analysis(
     [str(project_root / "font_studio.py")],
     pathex=[str(project_root)],
     binaries=[],
-    datas=[(str(project_root / "assets" / "fontstudio.ico"), "assets")],
-    hiddenimports=(
-        collect_submodules("fontTools.ttLib")
-        + collect_submodules("fontTools.cffLib")
-        + collect_submodules("fontTools.misc")
-    ),
+    datas=data_files,
+    # FontTools loads SFNT table modules by tag. Its other imports are
+    # statically discoverable, including the CFF and legacy preview paths.
+    hiddenimports=collect_submodules("fontTools.ttLib.tables"),
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(project_root / "packaging" / "restore_qt.py")] if os.name == "nt" else [],
     excludes=[
         "tkinter", "unittest", "pydoc",
         "ssl", "_ssl", "_hashlib",
@@ -74,6 +82,13 @@ a.binaries = filtered_binaries
 # Font Studio does not load Qt translation catalogs.
 a.datas = [entry for entry in a.datas if not entry[0].lower().endswith(".qm")]
 
+if os.name == "nt":
+    # Qt is restored before PyInstaller's standard PySide6 runtime hook.
+    # Keep the Python interpreter and all bootstrap dependencies in the normal archive.
+    build_archives = runpy.run_path(str(project_root / "packaging" / "qt_bundle.py"))["build_archives"]
+    a.binaries, qt_archives = build_archives(a.binaries, project_root / "build" / "qt")
+    a.datas.extend(qt_archives)
+
 pyz = PYZ(a.pure, cipher=block_cipher)
 exe = EXE(
     pyz,
@@ -86,7 +101,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=["qwindows.dll", "qmodernwindowsstyle.dll", "qico.dll"],
+    upx_exclude=["python3.dll", "qwindows.dll", "qmodernwindowsstyle.dll", "qico.dll"],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

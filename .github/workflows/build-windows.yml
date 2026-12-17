@@ -1,6 +1,13 @@
 name: Build Font Studio for Windows
 on:
   workflow_dispatch:
+env:
+  PYTHONUTF8: '1'
+  PYINSTALLER_ZLIB_COMPRESSION_LEVEL: '9'
+  PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' }}
+concurrency:
+  group: font-studio-windows-release
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
@@ -25,7 +32,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path "C:\font-studio\build\pyi-cache" | Out-Null
           "PYINSTALLER_CONFIG_DIR=C:\font-studio\build\pyi-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Compile check
-        run: python -m py_compile font_studio.py
+        run: python -m py_compile font_studio.py font_library.py folder_picker.py packaging/qt_bundle.py packaging/restore_qt.py
+      - name: Run library and offscreen interface tests
+        run: python -m unittest discover -s tests -v
+      - name: Exercise native Windows UI
+        env:
+          QT_QPA_PLATFORM: windows
+        run: python -m unittest discover -s tests -v -k WindowTests
       - name: Verify icon file
         run: |
           pwd
@@ -40,12 +53,24 @@ jobs:
             exit 1
           }
       - name: Build compact EXE
+        env:
+          # Keep traceback line numbers without storing per-expression column metadata.
+          PYTHONNODEBUGRANGES: '1'
         run: pyinstaller --noconfirm --clean packaging/fontstudio.spec
       - name: Report EXE size
         shell: pwsh
         run: |
           $exe = Get-Item "dist/FontStudio.exe"
           Write-Host ("FontStudio.exe size: {0:N2} MiB ({1:N0} bytes)" -f ($exe.Length / 1MB), $exe.Length)
+      - name: Check packaged folder preview, import, restart and shutdown
+        shell: pwsh
+        timeout-minutes: 6
+        run: ./tests/check_windows.ps1 -Executable ./dist/FontStudio.exe
+      - name: Verify per-user installation and all weights after restarting the EXE
+        timeout-minutes: 6
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/check_install_windows.py ./dist/FontStudio.exe
       - name: Publish EXE to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -59,20 +84,26 @@ jobs:
           overwrite_files: true
           files: dist/FontStudio.exe
 
-      # Keep a stable download URL pointing to the newest successful manual build.
-      # Historical build-N releases remain unchanged.
-      # Only builds selected from main may update the permanent download URL.
+      - name: Check numbered download before updating the stable URL
+        shell: pwsh
+        run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag "build-$env:GITHUB_RUN_NUMBER"
+
       - name: Update rolling latest EXE release
-        if: github.ref == 'refs/heads/main'
+        if: env.PUBLISH_LATEST == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Font Studio latest
           body: |
-            Rolling download for the newest successful manual Windows x64 build.
+            Windows x64 build ${{ github.run_number }} from ${{ github.ref_name }} (${{ github.sha }}).
             Direct download: https://github.com/${{ github.repository }}/releases/download/latest/FontStudio.exe
-            Historical builds remain available under their build-N tags.
+            Numbered build: https://github.com/${{ github.repository }}/releases/tag/build-${{ github.run_number }}
           prerelease: true
           make_latest: false
           overwrite_files: true
           files: dist/FontStudio.exe
+
+      - name: Confirm the stable download matches the tested EXE
+        if: env.PUBLISH_LATEST == 'true'
+        shell: pwsh
+        run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag latest
