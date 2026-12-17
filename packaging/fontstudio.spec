@@ -4,6 +4,7 @@
 Packaging-only configuration: font_studio.py and runtime behavior are unchanged.
 """
 import os
+import runpy
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -30,7 +31,7 @@ a = Analysis(
     hiddenimports=collect_submodules("fontTools.ttLib.tables"),
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(project_root / "packaging" / "restore_qt.py")] if os.name == "nt" else [],
     excludes=[
         "tkinter", "unittest", "pydoc",
         "ssl", "_ssl", "_hashlib",
@@ -80,6 +81,13 @@ a.binaries = filtered_binaries
 
 # Font Studio does not load Qt translation catalogs.
 a.datas = [entry for entry in a.datas if not entry[0].lower().endswith(".qm")]
+
+if os.name == "nt":
+    # Qt is restored before PyInstaller's standard PySide6 runtime hook.
+    # Keep the Python interpreter and all bootstrap dependencies in the normal archive.
+    build_archives = runpy.run_path(str(project_root / "packaging" / "qt_bundle.py"))["build_archives"]
+    a.binaries, qt_archives = build_archives(a.binaries, project_root / "build" / "qt")
+    a.datas.extend(qt_archives)
 
 pyz = PYZ(a.pure, cipher=block_cipher)
 exe = EXE(

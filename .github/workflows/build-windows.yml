@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
 env:
   PYTHONUTF8: '1'
+  PYINSTALLER_ZLIB_COMPRESSION_LEVEL: '9'
   PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' }}
 concurrency:
   group: font-studio-windows-release
@@ -31,7 +32,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "C:\font-studio\build\pyi-cache" | Out-Null
           "PYINSTALLER_CONFIG_DIR=C:\font-studio\build\pyi-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Compile check
-        run: python -m py_compile font_studio.py font_library.py folder_picker.py
+        run: python -m py_compile font_studio.py font_library.py folder_picker.py packaging/qt_bundle.py packaging/restore_qt.py
       - name: Run library and offscreen interface tests
         run: python -m unittest discover -s tests -v
       - name: Exercise native Windows UI
