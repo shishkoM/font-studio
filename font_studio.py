@@ -374,10 +374,10 @@ def glyph(p, name, box, color, filled=False):
 
 
 def symbol(name, color):
-    pix = QPixmap(40, 40)
+    pix = QPixmap(50, 40)
     pix.fill(Qt.transparent)
     with QPainter(pix) as painter:
-        glyph(painter, name, pix.rect(), color)
+        glyph(painter, name, QRect(10, 0, 40, 40), color)
     pix.setDevicePixelRatio(2)
     return QIcon(pix)
 
@@ -742,15 +742,16 @@ class WeightsDialog(QDialog):
         group = row.get("whole", row)
         self.group = group
         self.setWindowTitle(f"משקלים וסגנונות — {group['family']} ({group['installed']}/{group['count']})")
-        self.resize(min(760, owner.width() - 60), min(680, owner.height() - 45, 270 + 82 * group["count"]))
+        self.resize(min(760, owner.width() - 60), min(680, owner.height() - 45, 225 + 82 * group["count"]))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(10)
         title = plain_label(group["family"], "title")
         title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        title.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignVCenter)
         layout.addWidget(title)
         note = f"{group['installed']} מתוך {group['count']} סגנונות מותקנים"
-        if group is not row and group["count"] != row["count"]:
+        if group is not row and group["count"] != len(row["faces"]):
             note += "  ·  כולל משקלים מתיקיות אחרות בספרייה"
         layout.addWidget(plain_label(note, "heading"))
         self.model = FontListModel()
@@ -788,7 +789,8 @@ class WeightsDialog(QDialog):
             layout.addWidget(plain_label(note, "muted"))
         layout.addLayout(bar)
         self.list.selectionModel().currentChanged.connect(self.update_face)
-        self.list.setCurrentIndex(self.model.index(0))
+        current = next((i for i, face in enumerate(self.model.items) if face["sha256"] == row["digest"]), 0)
+        self.list.setCurrentIndex(self.model.index(current))
         self.list.doubleClicked.connect(self.try_weight)
         self.dismiss.setFocus()
 
@@ -972,6 +974,7 @@ class FontStudio(QMainWindow):
         name.setSpacing(1)
         name.addWidget(plain_label("Font Studio", "brand"), 0, Qt.AlignRight | Qt.AlignAbsolute)
         self.summary = plain_label("ספריית הגופנים", "small")
+        self.summary.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignVCenter)
         name.addWidget(self.summary)
         brand.addLayout(name, 1)
         side.addLayout(brand)
@@ -990,7 +993,7 @@ class FontStudio(QMainWindow):
         )
         self.collapse = button("", self.toggle_side, "quiet", "הצגה או הסתרה של סרגל הצד · F7")
         self.collapse.setAccessibleName("סרגל הצד")
-        self.collapse.setFixedWidth(38)
+        self.collapse.setFixedWidth(42)
         self.icons = {
             self.scan_btn: "folder",
             self.files_btn: "plus",
@@ -1227,8 +1230,11 @@ class FontStudio(QMainWindow):
     def update_icons(self):
         for item, icon in self.icons.items():
             color = "white" if item == self.scan_btn else self.colors["accent" if item.isChecked() else "sub"]
+            if item.property("iconColor") == color:
+                continue
+            item.setProperty("iconColor", color)
             item.setIcon(symbol(icon, color))
-            item.setIconSize(QSize(18, 18))
+            item.setIconSize(QSize(23, 18))
 
     def open_weights(self):
         index = self.list.currentIndex()
@@ -1420,6 +1426,15 @@ class FontStudio(QMainWindow):
                 if self.preview_dir
                 else folder_catalog(self.catalog, self.scope["matched"])
             )
+        if self.scope and not self.preview_dir:
+            # Match searches and previews within the folder, but keep the installation
+            # counters, filters and actions consistent with the complete family.
+            by_name = {r["family"].casefold(): r for r in self.catalog}
+            for row in visible:
+                group = by_name[row["family"].casefold()]
+                row["whole"] = group
+                for key in ("count", "installed", "installable", "missing"):
+                    row[key] = group[key]
         rows = filter_catalog(
             visible,
             self.search.text(),
@@ -1429,10 +1444,6 @@ class FontStudio(QMainWindow):
             self.sort.currentData(),
         )
         self.update_navigation(visible)
-        if self.scope and not self.preview_dir:
-            by_name = {r["family"].casefold(): r for r in self.catalog}
-            for row in rows:
-                row["whole"] = by_name[row["family"].casefold()]
         selection = self.list.selectionModel()
         scroll = self.list.verticalScrollBar().value()
         current = self.list.currentIndex().data()
@@ -1661,7 +1672,9 @@ class FontStudio(QMainWindow):
             self.close()
             return
         self.refresh()
-        self.statusBar().showMessage("לייבוא מהיר אפשר לגרור קבצים ותיקיות לחלון")
+        self.statusBar().showMessage(
+            "גררו קבצים או תיקיות לייבוא   ·   לחצו על מספר הסגנונות כדי לראות את כל המשקלים"
+        )
         self.maintenance.start()
         self.start_pending()
 
@@ -1803,8 +1816,15 @@ class FontStudio(QMainWindow):
                 )
                 if stop.is_set() or (cancel.is_set() and (automatic or preview)):
                     return result, []
+                if os.name == "nt" and not reconcile and not result["cancelled"]:
+                    # A folder can open before the first automatic system scan has run.
+                    target.refresh_installations(cancel)
+                    if cancel.is_set():
+                        result["cancelled"] = True
+                        if preview or stop.is_set():
+                            return result, []
                 catalog = target.catalog(stop)
-                if preview:
+                if preview and os.name != "nt":
                     installed = {f["sha256"] for group in known for f in group["faces"] if f["installed"]}
                     for group in catalog:
                         for f in group["faces"]:
@@ -2034,9 +2054,10 @@ class FontStudio(QMainWindow):
             db.backup()
             errors = []
             count = 0
-            for face in faces:
+            for i, face in enumerate(faces, 1):
                 if stop.is_set():
                     break
+                progress(i - 1, len(faces), f"מתקין {i} מתוך {len(faces)}  ·  {face['weight']}")
                 try:
                     install_windows_font(face)
                     db.mark_installed(face["sha256"])

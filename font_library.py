@@ -94,7 +94,7 @@ def file_hash(path: Path, cancel=None) -> str:
     return h.hexdigest()
 
 
-def windows_installed_font_locations(cancel=None):
+def windows_installed_font_locations(cancel=None, *, check_files=True):
     """Return Windows font folders and explicitly registered font files."""
     if os.name != "nt":
         return [], [], False
@@ -139,7 +139,7 @@ def windows_installed_font_locations(cancel=None):
     for path in dict.fromkeys(files):
         if cancel is not None and cancel.is_set():
             return [], [], False
-        if path.is_file():
+        if not check_files or path.is_file():
             unique_files.append(path)
     return unique_roots, unique_files, complete and (windir / "Fonts") in unique_roots
 
@@ -307,26 +307,43 @@ class Database:
             sizes = {r[0] for r in self.conn.execute("SELECT DISTINCT size FROM fonts")}
             cache = {row[0]: tuple(row[1:]) for row in self.conn.execute("SELECT * FROM system_fingerprints")}
             manifests = dict(self.conn.execute("SELECT source_digest, manifest FROM collection_cache"))
-        folders, registered, complete = windows_installed_font_locations(stop)
-        files = set(registered)
+        folders, registered, complete = windows_installed_font_locations(stop, check_files=False)
+        # Windows DirEntry already has the size and timestamps. Do not open every registered
+        # path twice, especially when there are thousands of fonts in the system directory.
+        remaining = set(registered)
         found, changes = set(), []
-        try:
 
-            def failed(exc):
-                nonlocal complete
-                complete = False
-
-            for directory in folders:
-                for root, dirs, names in os.walk(directory, onerror=failed):
-                    checkpoint(stop)
-                    dirs[:] = [d for d in dirs if not (Path(root) / d).is_junction()]
-                    files.update(
-                        Path(root) / name for name in names if Path(name).suffix.lower() in EXTENSIONS
-                    )
-            for path in files:
+        def candidates():
+            nonlocal complete
+            pending = list(folders)
+            while pending:
+                checkpoint(stop)
+                directory = pending.pop()
+                try:
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            checkpoint(stop)
+                            if entry.is_dir(follow_symlinks=False):
+                                if not Path(entry.path).is_junction():
+                                    pending.append(Path(entry.path))
+                            elif entry.is_file() and entry.name.lower().endswith(tuple(EXTENSIONS)):
+                                path = Path(entry.path)
+                                remaining.discard(path)
+                                yield path, entry.stat()
+                except OSError:
+                    complete = False
+            for path in remaining:
                 checkpoint(stop)
                 try:
-                    info = path.stat()
+                    yield path, path.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    complete = False
+
+        try:
+            for path, info in candidates():
+                try:
                     collection = path.suffix.lower() in {".ttc", ".otc"}
                     if info.st_size not in sizes and not (collection and manifests):
                         continue

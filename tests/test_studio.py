@@ -211,6 +211,73 @@ class ImportTests(LibraryCase):
             self.assertTrue(dest.exists())
             self.assertTrue(Path(face["path"]).is_file())
 
+    def test_windows_rejection_removes_new_registration_only(self):
+        import ctypes
+        import sys
+        from unittest.mock import MagicMock
+
+        self.scan(self.regular)
+        face = self.filtered()[0]["faces"][0]
+        registry = MagicMock()
+        windll = Mock()
+        windll.gdi32.AddFontResourceW.return_value = 0
+        registrations = {}
+
+        def query(key, name):
+            if name not in registrations:
+                raise FileNotFoundError()
+            return registrations[name], 1
+
+        registry.QueryValueEx.side_effect = query
+        registry.SetValueEx.side_effect = lambda key, label, _, kind, value: registrations.update(
+            {label: value}
+        )
+        registry.DeleteValue.side_effect = lambda key, label: registrations.pop(label)
+        with (
+            patch.dict(sys.modules, winreg=registry),
+            patch.dict(os.environ, LOCALAPPDATA=str(self.root)),
+            patch.object(ctypes, "windll", windll, create=True),
+        ):
+            with self.assertRaisesRegex(OSError, "Windows"):
+                lib.install_windows_font(face)
+            _, label, _, _, value = registry.SetValueEx.call_args.args
+            self.assertFalse(registrations)
+            self.assertFalse(Path(value).exists())
+            Path(value).write_bytes(self.regular.read_bytes())
+            registrations[label] = value
+            with self.assertRaisesRegex(OSError, "Windows"):
+                lib.install_windows_font(face)
+            self.assertEqual(registrations, {label: value})
+            self.assertTrue(Path(value).exists())
+            self.assertEqual(registry.DeleteValue.call_count, 1)
+
+    def test_startup_reconciles_hashes_and_keeps_uncertain_results(self):
+        self.scan(self.regular, self.bold)
+        system = self.root / "System"
+        system.mkdir()
+        with patch.object(
+            lib, "windows_installed_font_locations", return_value=([system], [self.regular], True)
+        ):
+            self.db.refresh_installations(self.cancel)
+            self.assertEqual(self.filtered()[0]["installed"], 1)
+            with patch.object(lib, "file_hash", side_effect=AssertionError("unchanged file read twice")):
+                self.db.refresh_installations(self.cancel)
+            self.regular.write_bytes(self.bold.read_bytes())
+            self.db.refresh_installations(self.cancel)
+            self.assertEqual(
+                [f["subfamily"] for f in self.filtered()[0]["faces"] if f["installed"]], ["Bold"]
+            )
+        with patch.object(lib, "windows_installed_font_locations", return_value=([system], [], False)):
+            self.db.refresh_installations(self.cancel)
+            self.assertEqual(self.filtered()[0]["installed"], 1)
+        with patch.object(lib, "windows_installed_font_locations", return_value=([system], [], True)):
+            self.cancel.set()
+            self.db.refresh_installations(self.cancel)
+            self.assertEqual(self.filtered()[0]["installed"], 1)
+            self.cancel.clear()
+            self.db.refresh_installations(self.cancel)
+            self.assertEqual(self.filtered()[0]["installed"], 0)
+
     def test_rollback_on_second_face_error(self):
         path = self.regular
         first = (*lib.font_metadata(path)[0], path, lib.file_hash(path))
@@ -324,7 +391,9 @@ class WindowTests(LibraryCase):
     def wait_until(self, condition):
         deadline = time.monotonic() + 5
         while not condition() and time.monotonic() < deadline:
-            QTest.qWait(10)
+            # qWait can hold the Python GIL on Windows across every filesystem call in a worker.
+            QApplication.processEvents()
+            time.sleep(0.005)
         self.assertTrue(condition())
 
     def open_window(self):
@@ -535,6 +604,55 @@ class WindowTests(LibraryCase):
         self.assertFalse(w.chosen)
         w.favorites.click()
         self.assertEqual(w.model.rowCount(), 1)
+
+    def test_navigation_and_whole_family_dialog_from_import_scope(self):
+        self.open_window()
+        w = self.win
+        w.db.mark_installed(lib.file_hash(self.regular))
+        w.load_catalog(w.db.catalog())
+        w.categories[2].click()
+        self.assertEqual(w.model.rowCount(), 1)
+        self.assertEqual(w.counts[w.categories[2]].text(), "1")
+        w.toggle_side()
+        self.assertTrue(w.sidebar.isHidden())
+        w.toggle_side()
+        with patch.object(lib, "windows_installed_font_locations", return_value=([], [self.regular], True)):
+            w.request_import([self.bold])
+            self.wait_until(lambda: not w.busy)
+        row = w.model.items[0]
+        self.assertEqual(len(row["faces"]), 1)
+        self.assertEqual(row["count"], 2)
+        self.assertEqual(w.counts[w.categories[2]].text(), "1")
+        dialog = ui.WeightsDialog(w, row)
+        dialog.show()
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.group["installed"], 1)
+        self.assertEqual(dialog.group["installable"], 1)
+        self.assertEqual(dialog.model.rowCount(), 2)
+        self.assertEqual(dialog.model.index(0).data(), "Regular (400)")
+        self.assertEqual(dialog.model.index(1).data(), "Bold (700)")
+        self.assertEqual(dialog.model.index(0).data(Qt.AccessibleDescriptionRole), "מותקן")
+        dialog.grab()
+        dialog.close()
+        w.leave_scope()
+        self.assertEqual(w.status.currentData(), "partial")
+        self.assertTrue(w.categories[2].isChecked())
+        w.categories[0].click()
+        self.assertEqual(w.model.rowCount(), 2)
+
+    def test_no_installation_on_cancel(self):
+        self.open_window()
+
+        def cancel():
+            modal = QApplication.activeModalWidget()
+            if modal:
+                modal.reject()
+
+        with patch.object(ui, "install_windows_font") as install:
+            ui.QTimer.singleShot(100, cancel)
+            self.click("install")
+            self.assertFalse(self.win.busy)
+            install.assert_not_called()
 
     def test_zoom_dark_mode_filter_reset_and_settings_recovery(self):
         self.config.write_text('{"preview_size":"bad", "preview_color":"invalid", "last_system_scan":"?"}')

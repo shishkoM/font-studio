@@ -86,7 +86,7 @@ public static class StudioKeyboard {
         if (Compare-Object -ReferenceObject $expected -DifferenceObject $actual) { throw 'Font hashes changed' }
         Start-Sleep -Milliseconds 600
         Close-StudioCheck $window 'after-import'
-        python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert db.execute('select count(*) from fonts where missing=0').fetchone()[0]==2; db.close(); print('IMPORT verified two hashes, two SQLite entries and integrity')" $database
+        python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; assert db.execute('select count(*) from fonts where missing=0 and installed=1').fetchone()[0]==2; db.close(); print('IMPORT verified two hashes, both Arial weights detected as installed, database integrity OK')" $database
         if ($LASTEXITCODE -ne 0) { throw 'Import validation failed' }
     }
     # The first automatic scan starts 1.8 s after catalog initialization.
