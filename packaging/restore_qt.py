@@ -4,7 +4,7 @@
 def restore_qt(root):
     import lzma
     import tarfile
-    from concurrent.futures import ThreadPoolExecutor
+    import threading
     from pathlib import Path
 
     def unpack(group):
@@ -33,9 +33,25 @@ def restore_qt(root):
             # The bootloader also cleans its temporary directory on exit.
             pass
 
-    # Independent streams share no output files. The decoder releases the GIL.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(unpack, ("gui", "widgets", "bindings")))
+    # Use only threads here. Importing the futures package also pulls in the
+    # process pool and multiprocessing runtime during PyInstaller analysis.
+    failures = []
+
+    def worker(group):
+        try:
+            unpack(group)
+        except Exception as exc:
+            failures.append(exc)
+
+    # Each group has disjoint output paths. The XZ decoder releases the GIL.
+    workers = [threading.Thread(target=worker, args=(group,)) for group in ("gui", "bindings")]
+    for thread in workers:
+        thread.start()
+    worker("widgets")
+    for thread in workers:
+        thread.join()
+    if failures:
+        raise failures[0]
 
 
 if __name__ == "__main__":

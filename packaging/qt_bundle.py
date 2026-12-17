@@ -1,6 +1,7 @@
 """Build three lossless Qt archives, keeping compatible libraries together."""
 
 import hashlib
+import io
 import lzma
 import tarfile
 from pathlib import Path
@@ -42,8 +43,7 @@ def build_archives(entries, directory):
                 member = tarfile.TarInfo(name)
                 member.size = len(data)
                 original[name] = hashlib.sha256(data).digest()
-                with source.open("rb") as f:
-                    tar.addfile(member, f)
+                tar.addfile(member, io.BytesIO(data))
 
         # Verify every resource before the EXE is assembled.
         with tarfile.open(path, mode="r:xz") as tar:

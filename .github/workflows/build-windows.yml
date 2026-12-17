@@ -53,6 +53,9 @@ jobs:
             exit 1
           }
       - name: Build compact EXE
+        env:
+          # Keep traceback line numbers without storing per-expression column metadata.
+          PYTHONNODEBUGRANGES: '1'
         run: pyinstaller --noconfirm --clean packaging/fontstudio.spec
       - name: Report EXE size
         shell: pwsh

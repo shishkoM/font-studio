@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from ctypes import wintypes as wt
 from pathlib import Path
 
@@ -74,11 +75,11 @@ def run(previous, candidate):
             print(f"STARTUP {label} samples_ms={samples} median_ms={statistics.median(samples)}", flush=True)
             if label == "previous":
                 launch(work, folder, do_import=True)
-                with sqlite3.connect(database(work)) as db:
+                with closing(sqlite3.connect(database(work))) as db, db:
                     assert (
                         db.execute("UPDATE fonts SET favorite=1 WHERE family='Studio Previous'").rowcount == 1
                     )
-        with sqlite3.connect(database(work)) as db:
+        with closing(sqlite3.connect(database(work))) as db, db:
             original, digest, favorite = db.execute(
                 "SELECT path,sha256,favorite FROM fonts WHERE family='Studio Previous'"
             ).fetchone()
@@ -93,7 +94,7 @@ def run(previous, candidate):
         collection.save(folder / "אוסף.ttc")
         collection.close()
         launch(work, folder, do_import=True)
-        with sqlite3.connect(database(work)) as db:
+        with closing(sqlite3.connect(database(work))) as db, db:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert (
                 db.execute("SELECT count(*) FROM fonts WHERE family='Studio Collection'").fetchone()[0] == 2
