@@ -95,7 +95,7 @@ from font_library import (
 )
 from font_preview import Sample, canvas, preview_bytes, raster
 from font_scripts import preview_encoding
-from font_updater import download_update, fetch_update, installed_build, launch_update
+from font_updater import download_update, fetch_update, installed_build, launch_update, update_channel
 
 APP_NAME = "Font Studio"
 APP_TITLE = APP_NAME
@@ -2830,7 +2830,10 @@ class FontStudio(QMainWindow):
         self.update_worker = None
         if info is None:
             if manual:
-                QMessageBox.information(self, "Font Studio", "מותקנת הבנייה העדכנית ביותר.")
+                QMessageBox.information(
+                    self, "Font Studio",
+                    "לא נמצאה בנייה חדשה יותר.\\nבנייה מותקנת: {}.\\nערוץ עדכונים: {}.".format(installed_build(), update_channel())
+                )
             return
         answer = QMessageBox.question(
             self, "עדכון זמין ל־Font Studio",
@@ -2901,6 +2904,11 @@ class FontStudio(QMainWindow):
 
 
 def main():
+    # A machine-readable probe lets CI verify metadata extracted by the frozen one-file EXE.
+    if len(sys.argv) == 3 and sys.argv[1] == "--updater-diagnostics":
+        payload = {"build": installed_build(), "channel": update_channel()}
+        Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
+        return
     # Give Windows a stable application identity so the taskbar uses the app icon.
     if sys.platform == "win32":
         try:
