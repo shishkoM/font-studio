@@ -102,7 +102,7 @@ def launch_update(downloaded: Path, target: Path, process_id: int, arguments: li
         raise ValueError("Invalid update paths.")
     script = downloaded.parent / "install-update.ps1"
     script.write_text(r"""
-param([int]$ProcessId, [string]$Target, [string]$Downloaded, [string]$ArgsJson)
+param([int]$ProcessId, [string]$Target, [string]$Downloaded, [string]$ArgsBase64)
 $ErrorActionPreference = 'Stop'
 $Backup = "$Target.previous"
 try {
@@ -112,7 +112,8 @@ try {
   Move-Item $Target $Backup
   try {
     Move-Item $Downloaded $Target
-    $args = @(ConvertFrom-Json $ArgsJson)
+    $argsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ArgsBase64))
+    $args = @(ConvertFrom-Json -InputObject $argsJson)
     $p = Start-Process -FilePath $Target -ArgumentList $args -PassThru
     Start-Sleep -Seconds 20
     $p.Refresh()
@@ -138,7 +139,7 @@ try {
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
          "-File", str(script), "-ProcessId", str(process_id), "-Target", str(target),
-         "-Downloaded", str(downloaded), "-ArgsJson", args],
+         "-Downloaded", str(downloaded), "-ArgsBase64", args],
         cwd=str(target.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         close_fds=True,
