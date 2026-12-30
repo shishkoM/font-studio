@@ -5,7 +5,7 @@ from font_updater import DOWNLOAD_URL, URL, UpdateInfo, parse_release
 
 def release(build, digest="sha256:" + "a" * 64, url=DOWNLOAD_URL):
     return {
-        "tag_name": "latest",
+        "tag_name": "test-updater-0.0.1" if "test-updater-0.0.1" in DOWNLOAD_URL else "latest",
         "body": f"Windows x64 build {build} from main (abc123).",
         "assets": [{"name": "FontStudio.exe", "browser_download_url": url, "digest": digest}],
     }
