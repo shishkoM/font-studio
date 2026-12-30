@@ -1,0 +1,24 @@
+name: Validate automatic updater
+on:
+  push:
+    branches:
+      - "fix/automatic-updater-tests"
+    paths:
+      - "font_updater.py"
+      - "tests/test_updater.py"
+      - ".github/workflows/updater-check.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile updater
+        run: python -m py_compile font_updater.py
+      - name: Run updater tests
+        run: python -m unittest discover -s tests -p "test_updater.py" -v
