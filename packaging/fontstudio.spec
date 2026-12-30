@@ -20,6 +20,11 @@ if build_number.isdecimal():
     stamp.parent.mkdir(exist_ok=True)
     stamp.write_text(build_number, encoding="ascii")
     data_files.append((str(stamp), "assets"))
+update_channel = os.environ.get("FONTSTUDIO_UPDATE_CHANNEL", "latest")
+if update_channel:
+    channel_stamp = project_root / "build" / "fontstudio-update-channel.txt"
+    channel_stamp.write_text(update_channel, encoding="ascii")
+    data_files.append((str(channel_stamp), "assets"))
 
 a = Analysis(
     [str(project_root / "font_studio.py")],
