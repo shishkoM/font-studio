@@ -14,6 +14,8 @@ from pathlib import Path
 
 API = "https://api.github.com/repos/shishkoM/font-studio/releases/tags/latest"
 URL = "https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe"
+# Public alias retained for tests and callers using the descriptive constant name.
+DOWNLOAD_URL = URL
 
 
 @dataclass(frozen=True)
