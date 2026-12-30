@@ -149,3 +149,5 @@ jobs:
         run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag latest
 
 # Verify embedded updater metadata before publishing each isolated test build.
+
+# Trigger second verified updater test build.
