@@ -15,6 +15,21 @@ $database = Join-Path $work "FontStudioData/fontstudio.sqlite3"
 New-Item -ItemType Directory -Path $sub -Force | Out-Null
 Copy-Item -LiteralPath $source -Destination $exe
 Write-Host ("SHA256 " + (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash)
+
+# Verify the updater metadata extracted from the actual frozen executable.
+$metadataPath = Join-Path $work "updater-metadata.json"
+$probe = Start-Process -FilePath $exe -ArgumentList @("--updater-diagnostics", $metadataPath) -Wait -PassThru
+if ($probe.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $metadataPath)) {
+    throw "Packaged updater metadata probe failed (exit $($probe.ExitCode))."
+}
+$metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+if ([int]$metadata.build -ne [int]$env:GITHUB_RUN_NUMBER) {
+    throw "Packaged build mismatch: expected $env:GITHUB_RUN_NUMBER, got $($metadata.build)."
+}
+if ($metadata.channel -ne $env:FONTSTUDIO_UPDATE_CHANNEL) {
+    throw "Packaged channel mismatch: expected $env:FONTSTUDIO_UPDATE_CHANNEL, got $($metadata.channel)."
+}
+Write-Host "UPDATER METADATA verified build=$($metadata.build) channel=$($metadata.channel)"
 $first = Join-Path $env:WINDIR 'Fonts/arial.ttf'
 $second = Join-Path $env:WINDIR 'Fonts/arialbd.ttf'
 Copy-Item -LiteralPath $first -Destination (Join-Path $fonts 'גופן רגיל.ttf')
