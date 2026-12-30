@@ -27,7 +27,7 @@ def update_channel() -> str:
             channel = DEFAULT_CHANNEL
     else:
         channel = os.environ.get("FONTSTUDIO_UPDATE_CHANNEL", DEFAULT_CHANNEL).strip()
-    return channel if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", channel) else DEFAULT_CHANNEL
+    return channel if re.fullmatch(r"[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*", channel) and len(channel) <= 50 else DEFAULT_CHANNEL
 
 
 def channel_urls(channel: str | None = None) -> tuple[str, str]:
