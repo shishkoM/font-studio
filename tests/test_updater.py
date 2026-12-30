@@ -56,5 +56,25 @@ class ReleaseParsingTests(unittest.TestCase):
             parse_release(data, 49)
 
 
+    def test_test_channel_urls_are_isolated_from_stable(self):
+        from font_updater import channel_urls
+        api_url, download_url = channel_urls("test-updater-0.0.1")
+        self.assertEqual(
+            api_url,
+            "https://api.github.com/repos/shishkoM/font-studio/releases/tags/test-updater-0.0.1",
+        )
+        self.assertEqual(
+            download_url,
+            "https://github.com/shishkoM/font-studio/releases/download/test-updater-0.0.1/FontStudio.exe",
+        )
+        self.assertNotEqual(download_url, "https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe")
+
+    def test_invalid_channel_names_fall_back_to_stable(self):
+        from unittest.mock import patch
+        from font_updater import update_channel
+        for value in ("../latest", "Latest", "test/channel", "", "a" * 51):
+            with self.subTest(value=value), patch.dict("os.environ", {"FONTSTUDIO_UPDATE_CHANNEL": value}):
+                self.assertEqual(update_channel(), "latest")
+
 if __name__ == "__main__":
     unittest.main()
