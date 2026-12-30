@@ -1,5 +1,6 @@
 name: Build Font Studio for Windows
 # Second 0.0.1 updater-test build trigger; no application source change.
+# Additional run after TLS packaging fix.
 on:
   workflow_dispatch:
   push:
