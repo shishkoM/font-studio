@@ -1,0 +1,42 @@
+name: Restore stable Font Studio download
+on:
+  push:
+    branches:
+      - "test/updater-0.0.1"
+    paths:
+      - ".github/workflows/restore-stable.yml"
+permissions:
+  contents: write
+jobs:
+  restore:
+    runs-on: windows-latest
+    steps:
+      - name: Download last stable build 49
+        shell: pwsh
+        run: |
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location "https://github.com/shishkoM/font-studio/releases/download/build-49/FontStudio.exe" --output FontStudio.exe
+          if ($LASTEXITCODE -ne 0) { throw "Could not download stable build 49" }
+          $hash = (Get-FileHash -LiteralPath FontStudio.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "STABLE_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Restoring build 49: $hash"
+      - name: Restore rolling stable release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Font Studio latest
+          body: |
+            Stable Font Studio Windows x64 build 49.
+            Direct download: https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe
+            This stable channel is separate from the automatic-updater test channel.
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: FontStudio.exe
+      - name: Verify stable download
+        shell: pwsh
+        run: |
+          curl.exe --proto '=https' --proto-redir '=https' --fail --silent --show-error --location "https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe" --output restored.exe
+          if ($LASTEXITCODE -ne 0) { throw "Could not download restored stable release" }
+          $actual = (Get-FileHash -LiteralPath restored.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:STABLE_SHA256) { throw "Stable latest URL does not match build 49" }
+          Write-Host "Stable latest restored and verified: $actual"
