@@ -127,3 +127,5 @@ jobs:
       - name: Confirm the published channel download matches the tested EXE
         shell: pwsh
         run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag ${{ env.FONTSTUDIO_UPDATE_CHANNEL }}
+
+# Trigger isolated updater-channel build after channel wiring and verification fixes.
