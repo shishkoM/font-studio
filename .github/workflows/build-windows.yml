@@ -148,6 +148,4 @@ jobs:
         shell: pwsh
         run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag latest
 
-# Trigger isolated updater-channel build after channel wiring and verification fixes.
-
-# Queue isolated channel build after separating the test publisher from stable latest.
+# Verify embedded updater metadata before publishing each isolated test build.
