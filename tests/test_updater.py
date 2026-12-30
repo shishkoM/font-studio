@@ -42,8 +42,12 @@ class ReleaseParsingTests(unittest.TestCase):
         self.assertEqual(DOWNLOAD_URL, URL)
 
     def test_rejects_non_dictionary_release(self):
-        with self.assertRaises(AttributeError):
+        with self.assertRaises(ValueError):
             parse_release(None, 49)
+        data = release(50)
+        data["assets"] = None
+        with self.assertRaises(ValueError):
+            parse_release(data, 49)
 
     def test_rejects_missing_build_number(self):
         data = release(50)
