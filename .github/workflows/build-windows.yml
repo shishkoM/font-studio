@@ -21,7 +21,8 @@ on:
 env:
   PYTHONUTF8: '1'
   PYINSTALLER_ZLIB_COMPRESSION_LEVEL: '9'
-  PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' || github.ref == 'refs/heads/test/updater-0.0.1' }}
+  FONTSTUDIO_UPDATE_CHANNEL: ${{ github.ref == 'refs/heads/test/updater-0.0.1' && 'test-updater-0.0.1' || 'latest' }}
+  PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' }}
 concurrency:
   group: font-studio-windows-release
   cancel-in-progress: false
@@ -71,6 +72,7 @@ jobs:
           }
       - name: Build compact EXE
         env:
+          FONTSTUDIO_UPDATE_CHANNEL: ${{ env.FONTSTUDIO_UPDATE_CHANNEL }}
           # Keep traceback line numbers without storing per-expression column metadata.
           PYTHONNODEBUGRANGES: '1'
         run: pyinstaller --noconfirm --clean packaging/fontstudio.spec
@@ -110,11 +112,12 @@ jobs:
         if: env.PUBLISH_LATEST == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Font Studio 0.0.1 latest (updater test)
+          tag_name: test-updater-0.0.1
+          name: Font Studio 0.0.1 updater test channel
           body: |
-            Font Studio version 0.0.1. Windows x64 build ${{ github.run_number }} from ${{ github.ref_name }} (${{ github.sha }}).
-            Direct download: https://github.com/${{ github.repository }}/releases/download/latest/FontStudio.exe
+            Font Studio version 0.0.1 — isolated updater test channel.
+            Windows x64 build ${{ github.run_number }} from ${{ github.ref_name }} (${{ github.sha }}).
+            Direct download: https://github.com/${{ github.repository }}/releases/download/test-updater-0.0.1/FontStudio.exe
             Numbered build: https://github.com/${{ github.repository }}/releases/tag/build-${{ github.run_number }}
           prerelease: true
           make_latest: false
