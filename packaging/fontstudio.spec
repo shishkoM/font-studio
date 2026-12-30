@@ -34,7 +34,6 @@ a = Analysis(
     runtime_hooks=[str(project_root / "packaging" / "restore_qt.py")] if os.name == "nt" else [],
     excludes=[
         "tkinter", "unittest", "pydoc",
-        "ssl", "_ssl", "_hashlib",
         "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.Qt3DInput",
         "PySide6.QtCharts", "PySide6.QtDataVisualization",
         "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
@@ -61,10 +60,6 @@ unneeded_dlls = {
     "d3dcompiler_47.dll",
     "qt6network.dll",
     "qt6svg.dll",
-    "libcrypto-3.dll",
-    "libssl-3.dll",
-    "_ssl.pyd",
-    "_hashlib.pyd",
     "ucrtbase.dll",
 }
 filtered_binaries = []
