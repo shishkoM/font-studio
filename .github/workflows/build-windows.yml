@@ -108,8 +108,8 @@ jobs:
         shell: pwsh
         run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag "build-$env:GITHUB_RUN_NUMBER"
 
-      - name: Update rolling latest EXE release
-        if: env.PUBLISH_LATEST == 'true'
+      - name: Publish isolated updater test channel
+        if: github.ref == 'refs/heads/test/updater-0.0.1'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: test-updater-0.0.1
@@ -124,8 +124,28 @@ jobs:
           overwrite_files: true
           files: dist/FontStudio.exe
 
-      - name: Confirm the published channel download matches the tested EXE
+      - name: Confirm the published test channel download matches the tested EXE
+        if: github.ref == 'refs/heads/test/updater-0.0.1'
         shell: pwsh
-        run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag ${{ env.FONTSTUDIO_UPDATE_CHANNEL }}
+        run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag test-updater-0.0.1
+
+      - name: Update stable latest EXE release
+        if: env.PUBLISH_LATEST == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Font Studio latest
+          body: |
+            Stable Font Studio Windows x64 build ${{ github.run_number }}.
+            Direct download: https://github.com/${{ github.repository }}/releases/download/latest/FontStudio.exe
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
+          files: dist/FontStudio.exe
+
+      - name: Confirm the stable download matches the tested EXE
+        if: env.PUBLISH_LATEST == 'true'
+        shell: pwsh
+        run: ./tests/verify_download.ps1 -Executable ./dist/FontStudio.exe -Tag latest
 
 # Trigger isolated updater-channel build after channel wiring and verification fixes.
