@@ -37,6 +37,8 @@ def installed_build() -> int:
 
 
 def parse_release(release: dict, current_build: int) -> UpdateInfo | None:
+    if not isinstance(release, dict):
+        raise ValueError("Invalid GitHub release metadata.")
     if release.get("tag_name") != "latest":
         raise ValueError("Unexpected Font Studio release tag.")
     match = re.search(r"Windows x64 build\s+([0-9]+)", str(release.get("body") or ""), re.I)
@@ -45,7 +47,10 @@ def parse_release(release: dict, current_build: int) -> UpdateInfo | None:
     build = int(match.group(1))
     if build <= current_build:
         return None
-    asset = next((a for a in release.get("assets", []) if a.get("name") == "FontStudio.exe"), None)
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("Release assets metadata is invalid.")
+    asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "FontStudio.exe"), None)
     if asset is None or asset.get("browser_download_url") != URL:
         raise ValueError("The expected FontStudio.exe release asset is missing.")
     digest = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", str(asset.get("digest") or ""))
@@ -115,8 +120,9 @@ try {
   try {
     Move-Item $Downloaded $Target
     $argsJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ArgsBase64))
-    $args = @(ConvertFrom-Json -InputObject $argsJson)
-    $p = Start-Process -FilePath $Target -ArgumentList $args -PassThru
+    $launchArgs = @(ConvertFrom-Json -InputObject $argsJson)
+    $quotedArgs = foreach ($arg in $launchArgs) { '"' + ([string]$arg).Replace('"', '\"') + '"' }
+    $p = Start-Process -FilePath $Target -ArgumentList ($quotedArgs -join ' ') -PassThru
     Start-Sleep -Seconds 20
     $p.Refresh()
     if ($p.HasExited) { throw 'Updated app exited during startup.' }
