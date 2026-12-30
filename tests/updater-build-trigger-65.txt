@@ -1,0 +1,2 @@
+Second sequential build for isolated automatic-updater test.
+Application version remains 0.0.1.
