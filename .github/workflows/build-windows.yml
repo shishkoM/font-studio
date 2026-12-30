@@ -1,4 +1,5 @@
 name: Build Font Studio for Windows
+# Second 0.0.1 updater-test build trigger; no application source change.
 on:
   workflow_dispatch:
   push:
