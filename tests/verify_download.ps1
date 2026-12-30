@@ -1,7 +1,7 @@
-# Validate exactly what a user gets from the stable, public URL.
+# Validate the exact public download for a numbered build or an isolated update channel.
 param(
     [Parameter(Mandatory)][string] $Executable,
-    [Parameter(Mandatory)][ValidatePattern('^(latest|build-[0-9]+)$')][string] $Tag
+    [Parameter(Mandatory)][ValidatePattern('^(latest|build-[0-9]+|test-updater-0\.0\.1)$')][string] $Tag
 )
 $ErrorActionPreference = 'Stop'
 $expected = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
