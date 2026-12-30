@@ -12,8 +12,30 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-API = "https://api.github.com/repos/shishkoM/font-studio/releases/tags/latest"
-URL = "https://github.com/shishkoM/font-studio/releases/download/latest/FontStudio.exe"
+REPOSITORY = "https://github.com/shishkoM/font-studio"
+API_BASE = "https://api.github.com/repos/shishkoM/font-studio/releases/tags"
+DOWNLOAD_BASE = REPOSITORY + "/releases/download"
+DEFAULT_CHANNEL = "latest"
+
+
+def update_channel() -> str:
+    if getattr(sys, "frozen", False):
+        bundle = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        try:
+            channel = (bundle / "assets" / "fontstudio-update-channel.txt").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            channel = DEFAULT_CHANNEL
+    else:
+        channel = os.environ.get("FONTSTUDIO_UPDATE_CHANNEL", DEFAULT_CHANNEL).strip()
+    return channel if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", channel) else DEFAULT_CHANNEL
+
+
+def channel_urls(channel: str | None = None) -> tuple[str, str]:
+    tag = channel or update_channel()
+    return f"{API_BASE}/{tag}", f"{DOWNLOAD_BASE}/{tag}/FontStudio.exe"
+
+
+API, URL = channel_urls()
 # Public alias retained for tests and callers using the descriptive constant name.
 DOWNLOAD_URL = URL
 
@@ -36,10 +58,14 @@ def installed_build() -> int:
     return int(value) if value.isdecimal() else 0
 
 
-def parse_release(release: dict, current_build: int) -> UpdateInfo | None:
+def parse_release(
+    release: dict, current_build: int, tag_name: str | None = None, download_url: str | None = None
+) -> UpdateInfo | None:
+    expected_tag = tag_name or update_channel()
+    expected_url = download_url or channel_urls(expected_tag)[1]
     if not isinstance(release, dict):
         raise ValueError("Invalid GitHub release metadata.")
-    if release.get("tag_name") != "latest":
+    if release.get("tag_name") != expected_tag:
         raise ValueError("Unexpected Font Studio release tag.")
     match = re.search(r"Windows x64 build\s+([0-9]+)", str(release.get("body") or ""), re.I)
     if not match:
@@ -51,24 +77,25 @@ def parse_release(release: dict, current_build: int) -> UpdateInfo | None:
     if not isinstance(assets, list):
         raise ValueError("Release assets metadata is invalid.")
     asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == "FontStudio.exe"), None)
-    if asset is None or asset.get("browser_download_url") != URL:
+    if asset is None or asset.get("browser_download_url") != expected_url:
         raise ValueError("The expected FontStudio.exe release asset is missing.")
     digest = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", str(asset.get("digest") or ""))
     if not digest:
         raise ValueError("GitHub did not provide a valid SHA-256 digest.")
-    return UpdateInfo(build, URL, digest.group(1).lower())
+    return UpdateInfo(build, expected_url, digest.group(1).lower())
 
 
 def fetch_update(current_build: int) -> UpdateInfo | None:
+    api_url, download_url = channel_urls()
     request = urllib.request.Request(
-        API,
+        api_url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "Font-Studio-Updater"},
     )
     with urllib.request.urlopen(request, timeout=12) as response:
         release = json.loads(response.read().decode("utf-8"))
     if not isinstance(release, dict):
         raise ValueError("Invalid GitHub release response.")
-    return parse_release(release, current_build)
+    return parse_release(release, current_build, update_channel(), download_url)
 
 
 def download_update(info: UpdateInfo, target_dir: Path) -> Path:
