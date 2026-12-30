@@ -95,6 +95,7 @@ from font_library import (
 )
 from font_preview import Sample, canvas, preview_bytes, raster
 from font_scripts import preview_encoding
+from font_updater import download_update, fetch_update, installed_build, launch_update
 
 APP_NAME = "Font Studio"
 APP_TITLE = APP_NAME
@@ -189,6 +190,38 @@ class Worker(QRunnable):
             self.signals.done.emit(self.fn(self.signals.progress.emit))
         except Exception:
             self.signals.error.emit(traceback.format_exc())
+
+
+class UpdateSignals(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+
+
+class UpdateCheckWorker(QRunnable):
+    def __init__(self, build):
+        super().__init__()
+        self.signals = UpdateSignals()
+        self.build = build
+
+    def run(self):
+        try:
+            self.signals.finished.emit(fetch_update(self.build))
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QRunnable):
+    def __init__(self, info, target_dir):
+        super().__init__()
+        self.signals = UpdateSignals()
+        self.info = info
+        self.target_dir = target_dir
+
+    def run(self):
+        try:
+            self.signals.finished.emit(download_update(self.info, self.target_dir))
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
 
 
 class FontListModel(QAbstractListModel):
@@ -1523,6 +1556,10 @@ class FontStudio(QMainWindow):
         self.search_timer.timeout.connect(self.refresh)
         self.startup_timer = QTimer(self, singleShot=True)
         self.startup_timer.timeout.connect(self.initialize_database)
+        self.update_check_running = False
+        self.update_download_running = False
+        self.update_worker = None
+        self.update_check_manual = False
         self.maintenance_due = True
         self.maintenance = QTimer(self, singleShot=True, interval=1800)
         self.maintenance.timeout.connect(self.scan_default_locations)
@@ -1552,6 +1589,9 @@ class FontStudio(QMainWindow):
         self.move(frame.topLeft())
 
     def init_ui(self):
+        help_menu = self.menuBar().addMenu("עזרה")
+        self.update_action = help_menu.addAction("בדיקת עדכונים…")
+        self.update_action.triggered.connect(lambda: self.check_for_updates(manual=True))
         central = QWidget()
         central.setObjectName("root")
         self.setCentralWidget(central)
@@ -2760,6 +2800,78 @@ class FontStudio(QMainWindow):
             message.setDetailedText("\n".join(errors))
             message.exec()
 
+    def check_for_updates(self, manual=False):
+        if os.name != "nt" or not getattr(sys, "frozen", False):
+            if manual:
+                QMessageBox.information(self, "בדיקת עדכונים", "בדיקת עדכונים זמינה בקובץ ההפעלה של Font Studio.")
+            return
+        if self.update_check_running or self.update_download_running:
+            if manual:
+                self.statusBar().showMessage("בדיקת עדכונים או הורדה כבר מתבצעת.")
+            return
+        build = installed_build()
+        if build <= 0:
+            if manual:
+                QMessageBox.warning(self, "בדיקת עדכונים", "לא ניתן לזהות את מספר הבנייה של קובץ ההפעלה.")
+            return
+        self.update_check_running = True
+        self.update_check_manual = manual
+        if manual:
+            self.statusBar().showMessage("בודק אם קיימת גרסה חדשה…")
+        worker = UpdateCheckWorker(build)
+        self.update_worker = worker
+        worker.signals.finished.connect(self.update_check_finished)
+        worker.signals.failed.connect(self.update_check_failed)
+        self.pool.start(worker)
+
+    def update_check_finished(self, info):
+        manual = self.update_check_manual
+        self.update_check_running = False
+        self.update_worker = None
+        if info is None:
+            if manual:
+                QMessageBox.information(self, "Font Studio", "מותקנת הבנייה העדכנית ביותר.")
+            return
+        answer = QMessageBox.question(
+            self, "עדכון זמין ל־Font Studio",
+            f"קיימת בנייה חדשה: {info.build}.\nהבנייה המותקנת: {installed_build()}.\n\nלהוריד ולאמת את העדכון כעת?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.update_download_running = True
+        self.update_action.setEnabled(False)
+        self.statusBar().showMessage(f"מוריד את Font Studio · בנייה {info.build}…")
+        worker = UpdateDownloadWorker(info, Path(sys.executable).resolve().parent)
+        self.update_worker = worker
+        worker.signals.finished.connect(self.update_download_finished)
+        worker.signals.failed.connect(self.update_download_failed)
+        self.pool.start(worker)
+
+    def update_check_failed(self, error):
+        manual = self.update_check_manual
+        self.update_check_running = False
+        self.update_worker = None
+        if manual:
+            QMessageBox.warning(self, "בדיקת עדכונים נכשלה", f"לא ניתן לבדוק עדכונים כרגע.\n\n{error}")
+
+    def update_download_finished(self, downloaded):
+        self.update_download_running = False
+        self.update_worker = None
+        self.update_action.setEnabled(True)
+        QMessageBox.information(self, "העדכון מוכן", "הקובץ הורד ואומת בהצלחה. Font Studio תיסגר, תתעדכן ותופעל מחדש.")
+        try:
+            launch_update(downloaded, Path(sys.executable).resolve(), os.getpid(), sys.argv[1:])
+            QApplication.quit()
+        except Exception as exc:
+            QMessageBox.warning(self, "לא ניתן להפעיל את העדכון", f"הקובץ אומת, אך ההחלפה לא התחילה.\n\n{exc}")
+
+    def update_download_failed(self, error):
+        self.update_download_running = False
+        self.update_worker = None
+        self.update_action.setEnabled(True)
+        QMessageBox.warning(self, "הורדת העדכון נכשלה", f"התוכנה הנוכחית לא שונתה.\n\n{error}")
+
     def closeEvent(self, event):
         self.maintenance.stop()
         self.save_timer.stop()
@@ -2811,6 +2923,9 @@ def main():
     if not app_icon.isNull():
         win.setWindowIcon(app_icon)
     win.show()
+    # Check quietly after the window is visible; network access never blocks startup.
+    if os.name == "nt" and getattr(sys, "frozen", False):
+        QTimer.singleShot(15000, win.check_for_updates)
     # Windows "Open with" and dropping a folder on the executable use the same read-only preview.
     initial = [Path(value).absolute() for value in sys.argv[1:] if value and not value.startswith("-")]
     if initial:
