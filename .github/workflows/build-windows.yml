@@ -1,10 +1,25 @@
 name: Build Font Studio for Windows
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'test/updater-0.0.1'
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'font_studio.py'
+      - 'font_updater.py'
+      - 'font_library.py'
+      - 'font_preview.py'
+      - 'font_scripts.py'
+      - 'folder_picker.py'
+      - 'packaging/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - 'assets/**'
 env:
   PYTHONUTF8: '1'
   PYINSTALLER_ZLIB_COMPRESSION_LEVEL: '9'
-  PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' }}
+  PUBLISH_LATEST: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/improve/font-studio-library' || github.ref == 'refs/heads/test/updater-0.0.1' }}
 concurrency:
   group: font-studio-windows-release
   cancel-in-progress: false
@@ -75,9 +90,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Font Studio build ${{ github.run_number }}
+          name: Font Studio 0.0.1 · בדיקת עדכון · בנייה ${{ github.run_number }}
           body: |
-            Automated Windows x64 build of Font Studio.
+            Font Studio version 0.0.1 — isolated automatic-updater test build.
+            Windows x64 build ${{ github.run_number }}.
             Download FontStudio.exe below.
           prerelease: true
           make_latest: false
@@ -93,9 +109,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Font Studio latest
+          name: Font Studio 0.0.1 latest (updater test)
           body: |
-            Windows x64 build ${{ github.run_number }} from ${{ github.ref_name }} (${{ github.sha }}).
+            Font Studio version 0.0.1. Windows x64 build ${{ github.run_number }} from ${{ github.ref_name }} (${{ github.sha }}).
             Direct download: https://github.com/${{ github.repository }}/releases/download/latest/FontStudio.exe
             Numbered build: https://github.com/${{ github.repository }}/releases/tag/build-${{ github.run_number }}
           prerelease: true
