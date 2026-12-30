@@ -1,6 +1,6 @@
 import unittest
 
-from font_updater import DOWNLOAD_URL, UpdateInfo, parse_release
+from font_updater import DOWNLOAD_URL, URL, UpdateInfo, parse_release
 
 
 def release(build, digest="sha256:" + "a" * 64, url=DOWNLOAD_URL):
@@ -37,6 +37,13 @@ class ReleaseParsingTests(unittest.TestCase):
         for digest in ("", "sha256:1234"):
             with self.assertRaises(ValueError):
                 parse_release(release(50, digest=digest), 49)
+
+    def test_download_url_alias_matches_runtime_url(self):
+        self.assertEqual(DOWNLOAD_URL, URL)
+
+    def test_rejects_non_dictionary_release(self):
+        with self.assertRaises(AttributeError):
+            parse_release(None, 49)
 
     def test_rejects_missing_build_number(self):
         data = release(50)
